@@ -47,7 +47,7 @@ struct TranslationHost: View {
         Color.clear
             .frame(width: 1, height: 1)
             .allowsHitTesting(false)
-            .translationTask(broker.configuration) { session in
+            .translationTask(broker.configuration) { @MainActor session in
                 let text = broker.pendingText
                 guard !text.isEmpty else { return }
                 let result = try? await session.translate(text).targetText
