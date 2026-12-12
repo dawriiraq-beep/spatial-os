@@ -20,6 +20,9 @@ final class HandCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         let timestamp: TimeInterval
         /// Horizontal field of view of the image's long side, degrees.
         let horizontalFOV: Float
+        /// Buffer size in pixels (640×480 unless the VGA preset was refused).
+        let width: Int
+        let height: Int
     }
 
     static let framesPerSecond: Int32 = 15
@@ -98,7 +101,9 @@ final class HandCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             return false
         }
         session.addOutput(output)
-        // Exactly 15 fps (when the active format allows it): enough for hands, cool and battery friendly.
+        session.commitConfiguration()
+        // Exactly 15 fps (when the active format allows it): enough for hands, cool and battery friendly. Set
+        // after the commit, which applies the preset's format and would reset the frame duration.
         let fps = Double(Self.framesPerSecond)
         if (try? device.lockForConfiguration()) != nil {
             let supported = device.activeFormat.videoSupportedFrameRateRanges.contains {
@@ -111,7 +116,6 @@ final class HandCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
             }
             device.unlockForConfiguration()
         }
-        session.commitConfiguration()
         let fov = device.activeFormat.videoFieldOfView
         lock.lock()
         if fov > 10, fov < 150 { fieldOfView = fov }
@@ -129,6 +133,7 @@ final class HandCameraFeed: NSObject, AVCaptureVideoDataOutputSampleBufferDelega
         lock.unlock()
         guard let handler else { return }
         let time = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sampleBuffer))
-        handler(Frame(buffer: UncheckedBox(buffer), timestamp: time.isFinite ? time : 0, horizontalFOV: fov))
+        handler(Frame(buffer: UncheckedBox(buffer), timestamp: time.isFinite ? time : 0, horizontalFOV: fov,
+                      width: CVPixelBufferGetWidth(buffer), height: CVPixelBufferGetHeight(buffer)))
     }
 }

@@ -78,6 +78,8 @@ final class WindowVisual {
         corner.position = window.cornerLocalCenter
         corner.isEnabled = !window.geometry.isCurved
         grab.position = window.grabLocalCenter
+        bar.scale = SIMD3<Float>(repeating: window.ornamentScale)
+        grab.scale = SIMD3<Float>(repeating: window.ornamentScale)
         appliedGeometryRevision = window.geometryRevision
         bar.position = window.barLocalCenter
         refreshBarTexture(for: window)
@@ -113,6 +115,8 @@ final class WindowVisual {
             }
             bar.position = window.barLocalCenter
             grab.position = window.grabLocalCenter
+            bar.scale = SIMD3<Float>(repeating: window.ornamentScale)
+            grab.scale = SIMD3<Float>(repeating: window.ornamentScale)
             corner.position = window.cornerLocalCenter
             corner.isEnabled = !window.geometry.isCurved && cornerMaterial != nil
             appliedPanelParams = SIMD4<Float>(repeating: -999)

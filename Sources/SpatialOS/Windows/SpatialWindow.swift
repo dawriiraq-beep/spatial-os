@@ -322,16 +322,22 @@ final class SpatialWindow: Identifiable {
 
     // MARK: Hit testing
 
-    /// Width of this window's ornament capsule (depends on how many controls its content shows).
+    /// Width of this window's ornament capsule (unscaled; depends on how many controls its content shows).
     var barWidth: Float { ControlBarLayout.width(count: controls.count) }
+
+    /// The ornament and grab pill grow with the 3 m cinema screen so they stay as easy to hit (by gaze dwell
+    /// too) as under a window at arm's length.
+    var ornamentScale: Float { isCinema ? 2.2 : 1 }
 
     /// The ornament floats `ControlBarLayout.gap` (20 pt ≈ 2 cm) below the window's bottom edge.
     var barLocalCenter: SIMD3<Float> {
-        SIMD3<Float>(0, -(geometry.height / 2) - ControlBarLayout.gap - ControlBarLayout.height / 2, 0.012)
+        let s = ornamentScale
+        return SIMD3<Float>(0, -(geometry.height / 2) - (ControlBarLayout.gap + ControlBarLayout.height / 2) * s, 0.012)
     }
 
     var grabLocalCenter: SIMD3<Float> {
-        SIMD3<Float>(0, barLocalCenter.y - ControlBarLayout.height / 2 - ControlBarLayout.grabGap, 0.012)
+        let s = ornamentScale
+        return SIMD3<Float>(0, barLocalCenter.y - (ControlBarLayout.height / 2 + ControlBarLayout.grabGap) * s, 0.012)
     }
 
     /// Centre of the ⌟ resize handle, just outside the bottom-right corner.
@@ -369,8 +375,9 @@ final class SpatialWindow: Identifiable {
         // Ornament (always flat, floats under the panel).
         let c = barLocalCenter
         let o = localOrigin - c
+        let s = ornamentScale
         if let bh = WindowGeometry.intersectPlane(origin: o, direction: localDir,
-                                                  width: barWidth, height: ControlBarLayout.height),
+                                                  width: barWidth * s, height: ControlBarLayout.height * s),
            best == nil || bh.t < (best?.distance ?? .greatestFiniteMagnitude) {
             let controls = self.controls
             let idx = ControlBarLayout.slotIndex(forU: bh.u, count: controls.count)
@@ -381,7 +388,8 @@ final class SpatialWindow: Identifiable {
         // Grab pill: large forgiving hit box.
         let go = localOrigin - grabLocalCenter
         if let gh = WindowGeometry.intersectPlane(origin: go, direction: localDir,
-                                                  width: ControlBarLayout.grabHitWidth, height: ControlBarLayout.grabHitHeight),
+                                                  width: ControlBarLayout.grabHitWidth * s,
+                                                  height: ControlBarLayout.grabHitHeight * s),
            best == nil || gh.t < (best?.distance ?? .greatestFiniteMagnitude) {
             best = WindowHit(windowID: id, distance: gh.t, point: ray.point(at: gh.t), u: gh.u, v: gh.v, region: .grab)
         }

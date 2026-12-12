@@ -117,6 +117,7 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] PC pairing QR via `VNDetectBarcodesRequest` on live ARKit / VR-feed frames (no camera hand-off); AVFoundation scanner kept only when no camera stream exists
 - [x] Liquid Glass: lighter translucent frost, top-edge specular and a view-dependent highlight gliding over windows and panels
 - [x] Claude + Gemini web apps
+- [x] PC pairing from the launcher (الكمبيوتر icon, works inside the headset with a glass cue card + ✕ cancel); cinema-screen ornament / grab pill scaled 2.2× for gaze dwell; VR hand camera frame rate set after the session commit, ray aspect from the real buffer size
 
 ## Verification status
 

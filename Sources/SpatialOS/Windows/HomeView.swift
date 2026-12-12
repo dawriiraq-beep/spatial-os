@@ -8,6 +8,7 @@ struct HomeItem: Equatable {
     enum Action: Equatable {
         case app(WebService)
         case gallery
+        case pcMirror
         case world(Int)          // ImmersiveEnvironment.rawValue, −1 = your room (live camera)
         case window(UUID)
         case workspace(UUID)
@@ -28,6 +29,7 @@ struct HomeItem: Equatable {
         switch action {
         case .app(let service): return "app:\(service.rawValue)"
         case .gallery: return "gallery"
+        case .pcMirror: return "pc-mirror"
         case .world(let raw): return "world:\(raw)"
         case .window(let id): return "win:\(id.uuidString)"
         case .workspace(let id): return "ws:\(id.uuidString)"
@@ -44,6 +46,11 @@ struct HomeItem: Equatable {
     static let gallery = HomeItem(id: "gallery", title: "المعرض", symbol: "photo.on.rectangle.angled",
                                   top: SIMD3<Double>(1.0, 0.78, 0.42), bottom: SIMD3<Double>(0.86, 0.30, 0.45),
                                   action: .gallery)
+
+    /// PC screen mirroring: scans the host's QR code in the live camera (also inside the headset).
+    static let pcMirror = HomeItem(id: "pc-mirror", title: "الكمبيوتر", symbol: "display",
+                                   top: SIMD3<Double>(0.45, 0.85, 0.85), bottom: SIMD3<Double>(0.08, 0.45, 0.50),
+                                   action: .pcMirror)
 
     static let saveWorkspace = HomeItem(id: "ws-save", title: "حفظ المساحة", symbol: "plus.square.on.square",
                                         top: SIMD3<Double>(0.72, 0.80, 0.92), bottom: SIMD3<Double>(0.26, 0.32, 0.46),
@@ -303,9 +310,10 @@ final class HomeView {
         }
         slotItems = Array(repeating: nil, count: HomeLayout.slotCount)
         appear = Array(repeating: 0, count: HomeLayout.slotCount)
-        // Row 1: ChatGPT, WhatsApp, TikTok, Instagram, YouTube · Row 2: Gallery, Browser, Claude, Gemini.
+        // Row 1: ChatGPT, WhatsApp, TikTok, Instagram, YouTube · Row 2: Gallery, Browser, Claude, Gemini, PC.
         let firstRow: [WebService] = [.chatgpt, .whatsapp, .tiktok, .instagram, .youtube]
         apps = firstRow.map(HomeItem.app) + [HomeItem.gallery] + [WebService.browser, .claude, .gemini].map(HomeItem.app)
+            + [HomeItem.pcMirror]
         worlds = HomeView.makeWorldItems()
         plate.cornerRadius = 0.09
         plate.minRenderInterval = 0.08

@@ -108,8 +108,8 @@ final class AppModel {
     @ObservationIgnored private var qrDeadline: CFTimeInterval = 0
     /// World ray of the air hand in the VR headset this frame (nil when no hand is visible).
     @ObservationIgnored private var vrHandRayNow: Ray?
-    /// Hand points from the VR feed are reported in units of its 640×480 sensor image.
-    static let vrHandViewport = CGSize(width: 640, height: 480)
+    /// Hand points from the VR feed are reported in pixels of its sensor image (640×480 normally).
+    @ObservationIgnored private var vrHandViewport = CGSize(width: 640, height: 480)
     /// Gaze dwell needed to click a control (keyboard keys are faster, see `updateDwell`).
     static let dwellDuration: Float = 1.2
     /// CoreMotion head pose — runs only while ARKit is suspended (VR, fully immersive worlds). In AR mode the
@@ -582,7 +582,7 @@ final class AppModel {
 
         driver.setMaximumFramesPerSecond(thermal.maxFramesPerSecond)
         if qrScanning, now > qrDeadline {
-            qrScanning = false
+            cancelQRScan()
             announce("No QR code found — run spatialos-host on your PC and try again")
         }
         updateTrackingFreeze()
@@ -808,6 +808,7 @@ final class AppModel {
         case ("answer", "close"):
             panels.hideAnswer()
             assistant.stopSpeaking()
+            if qrScanning { cancelQRScan() }
         case ("dock", "apps"): toggleHome()
         case ("dock", "control"): toggleControlCenter()
         case ("dock", "exit"): exitVR()
@@ -926,8 +927,9 @@ final class AppModel {
     private func handleVRCameraFrame(_ frame: HandCameraFeed.Frame) {
         guard vrActive else { return }
         vrCameraFOV = frame.horizontalFOV
+        if frame.width > 0, frame.height > 0 { vrHandViewport = CGSize(width: frame.width, height: frame.height) }
         hands.submit(pixelBuffer: frame.buffer, timestamp: frame.timestamp, orientation: interfaceOrientation,
-                     viewport: Self.vrHandViewport)
+                     viewport: vrHandViewport)
         if qrScanning {
             scanForQR(frame.buffer, timestamp: frame.timestamp,
                       orientation: HandVisionWorker.imageOrientation(for: interfaceOrientation))
@@ -936,17 +938,18 @@ final class AppModel {
 
     /// World ray from the head through the air hand seen by the back camera (VR headset, landscape-right).
     ///
-    /// Hand points arrive in the upright 640×480 sensor image (x right, y down). In landscape-right that image
-    /// is upright on screen: image right = render-camera +X, image up = render-camera +Y, and the back camera
-    /// looks along the camera's −Z. With the camera's horizontal field of view h (vertical from the 4:3 aspect):
-    ///     local = ((2x − 1)·tan(h/2), (1 − 2y)·tan(h/2)·¾, −1),   world = R_head · local
+    /// Hand points arrive in the upright sensor image (x right, y down, normalized by its size). In
+    /// landscape-right that image is upright on screen: image right = render-camera +X, image up = render-camera
+    /// +Y, and the back camera looks along the camera's −Z. With the camera's horizontal field of view h and the
+    /// image aspect H/W (¾ for 640×480):
+    ///     local = ((2x − 1)·tan(h/2), (1 − 2y)·tan(h/2)·H/W, −1),   world = R_head · local
     /// where R_head is the gyro head pose (`MotionHeadTracker`, already in render-camera axes). Checks:
     ///  • hand in the image centre → local (0, 0, −1) → straight ahead along the head's forward;
     ///  • hand at the top edge (y = 0) → +Y → above the gaze point, toward the screen's up;
     ///  • hand at the right edge (x = 1) → +X → to the right of the gaze point.
     private func vrHandRay(_ point: CGPoint) -> Ray? {
         guard vrActive, interfaceOrientation == .landscapeRight else { return nil }
-        let viewport = Self.vrHandViewport
+        let viewport = vrHandViewport
         let x = Float(point.x / viewport.width), y = Float(point.y / viewport.height)
         let tanH = tanf(vrCameraFOV.clamped(to: 30...120) * .pi / 360)
         let tanV = tanH * Float(viewport.height / viewport.width)
@@ -1088,6 +1091,12 @@ final class AppModel {
             qrLastSubmit = 0
             qrDeadline = CACurrentMediaTime() + 60
             announce("وجّه الكاميرا نحو رمز QR على شاشة الكمبيوتر")
+            if vrActive {
+                // No 2D overlay inside the headset: the glass card in front of you is the cue (✕ cancels).
+                answerState = AnswerCardState(question: "", answer: "وجّه رأسك نحو رمز QR على شاشة الكمبيوتر — يبحث SpatialOS عنه الآن",
+                                              cloud: false, speaking: false, arabic: true)
+                panels.showAnswer(until: qrDeadline)
+            }
         } else {
             ar.pause()
             showQRScanner = true
@@ -1096,6 +1105,7 @@ final class AppModel {
 
     func cancelQRScan() {
         qrScanning = false
+        if vrActive { panels.hideAnswer() }
     }
 
     /// One QR pass every 0.2 s on the detector's queue (never more than one in flight).
@@ -1109,7 +1119,7 @@ final class AppModel {
                 guard let self else { return }
                 self.qrInFlight = false
                 guard self.qrScanning, let payload else { return }
-                self.qrScanning = false
+                self.cancelQRScan()
                 self.haptics.play(.windowOpen)
                 self.connectMirror(code: payload)
             }
@@ -1389,6 +1399,9 @@ final class AppModel {
             case .gallery:
                 home.close()
                 openGallery()
+            case .pcMirror:
+                home.close()
+                beginPCMirror()
             case .world(let raw):
                 if let world = ImmersiveEnvironment(rawValue: raw) {
                     environments.select(world)
