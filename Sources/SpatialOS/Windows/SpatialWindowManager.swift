@@ -89,7 +89,7 @@ final class SpatialWindowManager {
     }
 
     /// The single window that is "active" for rendering: the cinema screen, else the window under a pointer,
-    /// else the focused one. Only this window's web page is captured at 30 fps.
+    /// else the focused one. Only this window's web page is captured at 15 fps.
     var primaryWindowID: UUID? {
         if let cinema = windows.first(where: { $0.isCinema }) { return cinema.id }
         if let touch = pointers[.touch] { return touch.windowID }
@@ -587,7 +587,7 @@ final class SpatialWindowManager {
             let attentionTarget: Float = hovered ? 1 : (w.id == focusedID ? 0.6 * recent : 0)
             w.attention += (attentionTarget - w.attention) * attentionK
 
-            // Exactly one window (the primary one) is captured at the active 30 fps rate.
+            // Exactly one window (the primary one) is captured at the active 15 fps rate.
             w.content.tick(now: now, isFocused: w.id == primaryID)
         }
         audio.update(listener: viewer.transform, windows: windows, dt: dt)

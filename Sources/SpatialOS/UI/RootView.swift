@@ -19,6 +19,15 @@ struct RootView: View {
 
             if !model.glassesActive && !model.vrActive {
                 HUDView()
+                HandCursorOverlay(hands: model.hands)
+            }
+
+            if model.cameraAccessDenied || model.ar.cameraDenied {
+                CameraAccessCard()
+            }
+
+            if !model.vrActive {
+                BuildBadge()
             }
 
             TranslationHost(broker: model.assistant.translator)

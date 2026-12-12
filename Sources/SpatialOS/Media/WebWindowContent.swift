@@ -4,11 +4,12 @@ import UIKit
 /// A live web app (YouTube, Instagram, TikTok, X, Google Maps, Messenger, WhatsApp Web, ChatGPT, browser)
 /// rendered into a RealityKit texture, with direct touch forwarding back into the page.
 ///
-/// Frame path: `WebFramePump` (30 Hz, its own clock) → `takeSnapshot` (rendered out of process by WebKit;
-/// a render-server `drawHierarchy` capture only while hardware video is playing) → `LiveTexture` →
-/// background `TextureUploadWorker`. Touch path: every 120 Hz `tick` flushes coalesced scroll deltas
-/// (native `UIScrollView` offset for the document, one in-flight JS call for inner scrollers) plus fling
-/// momentum, so fingers never queue up JavaScript round-trips.
+/// Frame path: `WebFramePump` (15 Hz, its own clock) → `WKWebView.takeSnapshot` on the main thread (rendered
+/// by WebKit itself; never `CALayer.render(in:)` / `drawHierarchy`, which return black frames for WebKit's
+/// out-of-process content) → `LiveTexture` → background `TextureUploadWorker`.
+/// Touch path: every 120 Hz `tick` flushes coalesced scroll deltas (native `UIScrollView` offset for the
+/// document, one in-flight JS call for inner scrollers) plus fling momentum, so fingers never queue up
+/// JavaScript round-trips.
 @MainActor
 final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKUIDelegate {
     let service: WebService
@@ -30,17 +31,19 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
 
     var persistedURL: String? { webView.url?.absoluteString }
 
-    private let viewport: CGSize
     private var active = false
     private var isFocused = false
 
     // Capture
+    /// Widest snapshot / texture, in pixels.
+    static let maxCapturePixels: CGFloat = 960
     private var lastCapture: CFTimeInterval = 0
     private var captureInFlight = false
-    private var videoPlaying = false
-    private var lastVideoPoll: CFTimeInterval = 0
-    private var videoRenderer: UIGraphicsImageRenderer?
-    private var videoRendererScale: CGFloat = 0
+    private var captureStarted: CFTimeInterval = 0
+    private var captureToken = 0
+    /// `afterScreenUpdates` for snapshots. Switched off for good if WebKit ever leaves a snapshot pending
+    /// (it waits for a presentation update that a page that is not repainting never sends).
+    private var snapshotAfterScreenUpdates = true
 
     // Audio
     private var lastGainApply: CFTimeInterval = 0
@@ -69,7 +72,6 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
 
     init(service: WebService, url: URL? = nil) throws {
         self.service = service
-        self.viewport = service.viewport
         self.title = service.title
         self.contentAspect = Float(service.viewport.width / service.viewport.height)
 
@@ -84,6 +86,8 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         config.websiteDataStore = WKWebsiteDataStore.default()
 
         let view = WKWebView(frame: CGRect(origin: .zero, size: service.viewport), configuration: config)
+        // Touch reaches the page through JavaScript / the scroll view offset, never through UIKit hit-testing.
+        view.isUserInteractionEnabled = false
         view.isOpaque = true
         view.backgroundColor = UIColor(white: 0.04, alpha: 1)
         view.scrollView.backgroundColor = UIColor(white: 0.04, alpha: 1)
@@ -94,11 +98,10 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         view.customUserAgent = service.userAgent
         self.webView = view
 
-        // Texture fits inside 1280×720 (720×1280 for portrait feeds): sharp enough on a 1.6 m window, cheap to
-        // capture and upload. Background windows are captured at 0.75 of it (≤ 960×540).
-        let landscape = service.viewport.width >= service.viewport.height
-        let box = landscape ? CGSize(width: 1280, height: 720) : CGSize(width: 720, height: 1280)
-        let textureScale = min(box.width / service.viewport.width, box.height / service.viewport.height)
+        // Texture: the page's own size with the long edge capped at 960 px (960×600 landscape pages,
+        // 540×960 / 640×960 portrait feeds). Background windows are captured at 0.75 of it.
+        let longEdge = max(service.viewport.width, service.viewport.height)
+        let textureScale = min(1, Self.maxCapturePixels / longEdge)
         self.texture = try LiveTexture(width: Int((service.viewport.width * textureScale).rounded()),
                                        height: Int((service.viewport.height * textureScale).rounded()))
         super.init()
@@ -141,21 +144,23 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         flushDrag()
     }
 
-    // MARK: 30 Hz pump — capture
+    // MARK: 15 Hz pump — capture
 
     /// The one window the user is working with (set every frame by the window manager). Only it is
-    /// captured at 30 fps; every other window drops to the background rate (4 fps) and resolution.
+    /// captured at 15 fps; every other window drops to the background rate (2 fps) and resolution.
     var isActiveWindow: Bool { isFocused }
 
-    /// Called by `WebFramePump` on its own 30 Hz clock. Background windows may only start a capture when the
+    /// Called by `WebFramePump` on its own 15 Hz clock. Background windows may only start a capture when the
     /// pump grants them the tick's single background slot (`mayCaptureBackground`), so they never bunch up.
     /// Returns true when a capture was started.
     @discardableResult
     func pump(now: CFTimeInterval, mayCaptureBackground: Bool) -> Bool {
         guard active else { return false }
-        if now - lastVideoPoll > (isFocused ? 1.5 : 4.0) {
-            lastVideoPoll = now
-            pollVideoState()
+        if captureInFlight, now - captureStarted > 1.0 {
+            // WebKit never answered this snapshot: drop it (its late result is ignored by token) and stop
+            // waiting for screen updates, which is what left it pending.
+            captureInFlight = false
+            snapshotAfterScreenUpdates = false
         }
         if now - lastGainApply > 1.0 || abs(gain - appliedGain) > 0.03 {
             lastGainApply = now
@@ -166,57 +171,29 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         let fps = max(isFocused ? governor.focusedWebFPS : governor.backgroundWebFPS, 1)
         guard !captureInFlight, !texture.isUploading, now - lastCapture >= 0.92 / fps else { return false }
         lastCapture = now
-        capture(resolution: isFocused ? governor.activeResolutionScale : governor.inactiveResolutionScale)
+        capture(now: now, resolution: isFocused ? governor.activeResolutionScale : governor.inactiveResolutionScale)
         return true
     }
 
-    private func capture(resolution: Double) {
-        if videoPlaying {
-            // Hardware-decoded video layers only appear in a render-server capture (main thread, synchronous),
-            // drawn straight at the texture size (≤ 1280×720; background ≤ 960×540) so it stays short.
-            let fit = min(CGFloat(texture.pixelWidth) / viewport.width, CGFloat(texture.pixelHeight) / viewport.height)
-            let scale = max(fit * CGFloat(resolution), 0.3)
-            if videoRenderer == nil || videoRendererScale != scale {
-                let format = UIGraphicsImageRendererFormat()
-                format.scale = scale
-                format.opaque = true
-                format.preferredRange = .standard
-                videoRenderer = UIGraphicsImageRenderer(size: viewport, format: format)
-                videoRendererScale = scale
-            }
-            guard let renderer = videoRenderer else { return }
-            let bounds = CGRect(origin: .zero, size: viewport)
-            let view = webView
-            let image = renderer.image { _ in
-                _ = view.drawHierarchy(in: bounds, afterScreenUpdates: false)
-            }
-            if let cg = image.cgImage { texture.present(cgImage: cg) }
-            return
-        }
-
+    /// One `takeSnapshot` (main thread; WebKit renders it), at most 960 px wide.
+    private func capture(now: CFTimeInterval, resolution: Double) {
         captureInFlight = true
+        captureStarted = now
+        captureToken &+= 1
+        let token = captureToken
         let config = WKSnapshotConfiguration()
-        config.afterScreenUpdates = true
+        config.afterScreenUpdates = snapshotAfterScreenUpdates
+        // `snapshotWidth` is in points; the image comes back at the screen scale.
         let screenScale = max(webView.traitCollection.displayScale, 1)
-        config.snapshotWidth = NSNumber(value: Double(texture.pixelWidth) * resolution / Double(screenScale))
+        let pixels = min(Self.maxCapturePixels, CGFloat(texture.pixelWidth)) * CGFloat(resolution)
+        config.snapshotWidth = NSNumber(value: Double(max(pixels, 64) / screenScale))
         webView.takeSnapshot(with: config) { [weak self] image, _ in
             let frame = image?.cgImage.map { UncheckedBox($0) }
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, token == self.captureToken else { return }
                 self.captureInFlight = false
                 if let frame { self.texture.present(cgImage: frame.value) }
             }
-        }
-    }
-
-    private func pollVideoState() {
-        let script = """
-        (function(){var v=document.querySelectorAll('video');for(var i=0;i<v.length;i++){var e=v[i];
-        if(!e.paused&&!e.ended&&e.readyState>2&&e.offsetWidth>0)return true;}return false;})()
-        """
-        webView.evaluateJavaScript(script) { [weak self] result, _ in
-            let playing = (result as? Bool) ?? false
-            Task { @MainActor in self?.videoPlaying = playing }
         }
     }
 

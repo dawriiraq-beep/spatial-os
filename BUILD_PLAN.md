@@ -95,6 +95,12 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] visionOS Home View (`HomeView`): curved 6×3 grid on a 1.35 m arc (bowl: outer rows nearer), every icon its own 3D sprite panel (glossy gradient sphere, specular, glyph, rim, label) — hover floats it 4.5 cm toward you, grows 12 % and adds a glass halo (`glassSurface` sprite mode); staggered cascade; Apps / Worlds tabs + paging capsule; replaces the flat launcher and the 2D library card
 - [x] Spatial Workspaces: named, viewer-relative window arrangements (+ world and immersion) in `workspaces.json`; one-tap restore from the dock's More ▸ Workspaces menu, manage sheet (save with name, rename, delete)
 
+## Phase 12 — On-device runtime fixes (no new features)
+- [x] Black camera at launch: camera permission checked / requested before `ARSession.run` (denied → "Camera access is off" card with Open Settings instead of a silent black screen); every (re)start runs a lean `ARWorldTrackingConfiguration` (no front-camera face gaze, segmentation, LiDAR mesh or initial map) and adds them ~1 s after the first frame; the saved-map relocalization waits for a live camera; session failures re-run with fewer extras (front camera dropped first, then lean only) instead of re-running the failing configuration; `.cameraFeed()` background and 0 % immersion at launch; Camera Control's AVCaptureSession starts only after ARKit streams; foreground return re-runs a stalled camera at once
+- [x] Black web windows: `drawHierarchy` capture path removed — `WKWebView.takeSnapshot` only (no `CALayer.render(in:)` anywhere), 15 fps for the active window / 2 fps for background windows, ≤ 960 px wide; landscape web views have a real 960×600 frame (portrait feeds keep 540×960 / 640×960); host container alpha 0.02 on that one level, web views `isUserInteractionEnabled = false`; a snapshot WebKit never answers is dropped after 1 s and `afterScreenUpdates` switched off
+- [x] Hand tracking: Vision hand pose at 15 Hz on `DispatchQueue.global(qos: .userInteractive)`, fed from `session(_:didUpdate:)`; image orientation + `displayTransform` from the real interface orientation; only thumb + index tips required (wrist may be out of frame); 2D `HandCursorOverlay` ring follows the fingertips and turns green on pinch
+- [x] Build badge: "Build: #<commit count> · <short sha>" top-left (`CFBundleVersion` + `SOSGitCommit` injected by `build-ipa.yml` with full-history checkout)
+
 ## Verification status
 
 | Check | Result |
@@ -105,6 +111,7 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 | Phase 1–6 Swift files: `swiftc -parse` + `MirrorProtocol.swift` Swift 6 compile (done once, before the no-Swift-on-Linux rule) | pass |
 | Phase 7–8 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
 | Phase 10 Swift / Metal files | manual review (Swift 6 isolation, `@Sendable` boxes for cross-queue frames, imports) + bracket-balance check; compiled by `build-ipa.yml` |
+| Phase 12 Swift files | manual review (Swift 6 isolation, Sendable captures in the Vision / snapshot / permission callbacks, imports); compiled by `build-ipa.yml` |
 | Phase 11 Swift / Metal files | manual review + bracket-balance check; 11A compiled green in `build-ipa.yml` (run 48958911863), 11B compiled by `build-ipa.yml` |
 | Swift files importing ARKit / RealityKit / Metal / VideoToolbox / Vision / SwiftUI | **not compiled** (no Xcode/macOS here); first full compile happens in the `build-ipa.yml` job |
 | `project.yml` / workflows YAML parse | pass |

@@ -2,6 +2,7 @@
 import CoreGraphics
 import CoreVideo
 import Observation
+import UIKit
 @preconcurrency import Vision
 
 /// One detected hand, in normalized image space (origin top-left, sensor orientation).
@@ -24,10 +25,11 @@ struct HandFrame: Sendable {
     var timestamp: TimeInterval
 }
 
-/// Runs Vision hand-pose detection on a private serial queue (its own thread, never the main thread).
-/// Confined to that queue, hence `@unchecked Sendable`; only `HandFrame` values leave it.
+/// Runs Vision hand-pose detection off the main thread on `DispatchQueue.global(qos: .userInteractive)`.
+/// The tracker keeps at most one pass in flight, so the shared request is never used by two threads at once
+/// (hence `@unchecked Sendable`); only `HandFrame` values leave the worker.
 final class HandVisionWorker: @unchecked Sendable {
-    private let queue = DispatchQueue(label: "com.spatialos.hands.vision", qos: .userInitiated)
+    private let queue = DispatchQueue.global(qos: .userInteractive)
     private let request: VNDetectHumanHandPoseRequest
 
     init() {
@@ -36,16 +38,39 @@ final class HandVisionWorker: @unchecked Sendable {
         request = r
     }
 
-    /// - Parameter uprightPortrait: the phone is held in portrait. The landscape camera buffer is then handed
-    ///   to Vision as `.right` (EXIF 6: sensor row 0 = visual right, column 0 = visual top) so hands are
-    ///   upright for the pose model, and every result point is mapped back to sensor coordinates before
-    ///   `ARFrame.displayTransform` (which expects sensor-space, top-left-origin normalized points).
-    func process(buffer: UncheckedBox<CVPixelBuffer>, uprightPortrait: Bool, displayTransform: CGAffineTransform,
-                 viewport: CGSize, timestamp: TimeInterval, completion: @escaping @Sendable (HandFrame?) -> Void) {
+    /// Orientation that makes the back camera's landscape sensor buffer upright for a given interface
+    /// orientation (so hands are upright for the pose model).
+    static func imageOrientation(for interface: UIInterfaceOrientation) -> CGImagePropertyOrientation {
+        switch interface {
+        case .landscapeRight: return .up
+        case .landscapeLeft: return .down
+        case .portraitUpsideDown: return .left
+        default: return .right
+        }
+    }
+
+    /// Vision point (normalized, lower-left origin, in the image as oriented for Vision) → sensor point
+    /// (normalized, top-left origin), which is what `ARFrame.displayTransform` expects. With u = the upright
+    /// top-left point (ux = vx, uy = 1 − vy):
+    ///  .up    upright = sensor                     ⇒ sensor = (vx, 1 − vy)
+    ///  .right upright = (1 − sy, sx)   (90° CW)    ⇒ sensor = (1 − vy, 1 − vx)
+    ///  .down  upright = (1 − sx, 1 − sy)  (180°)   ⇒ sensor = (1 − vx, vy)
+    ///  .left  upright = (sy, 1 − sx)   (90° CCW)   ⇒ sensor = (vy, vx)
+    static func sensorPoint(_ p: CGPoint, orientation: CGImagePropertyOrientation) -> CGPoint {
+        switch orientation {
+        case .right: return CGPoint(x: 1 - p.y, y: 1 - p.x)
+        case .down: return CGPoint(x: 1 - p.x, y: p.y)
+        case .left: return CGPoint(x: p.y, y: p.x)
+        default: return CGPoint(x: p.x, y: 1 - p.y)
+        }
+    }
+
+    func process(buffer: UncheckedBox<CVPixelBuffer>, orientation: CGImagePropertyOrientation,
+                 displayTransform: CGAffineTransform, viewport: CGSize, timestamp: TimeInterval,
+                 completion: @escaping @Sendable (HandFrame?) -> Void) {
         queue.async { [self] in
             let request = self.request
             let pixelBuffer = buffer.value
-            let orientation: CGImagePropertyOrientation = uprightPortrait ? .right : .up
             let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
             guard (try? handler.perform([request])) != nil, let results = request.results, !results.isEmpty else {
                 completion(HandFrame(hands: [], displayTransform: displayTransform, viewport: viewport, timestamp: timestamp))
@@ -53,12 +78,7 @@ final class HandVisionWorker: @unchecked Sendable {
             }
             let sensorW = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
             let sensorH = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
-            // Vision point (lower-left origin, in the oriented image) → sensor point (top-left origin).
-            //  .up:    sensor = (vx, 1 − vy)
-            //  .right: upright (top-left) = (1 − sy, sx)  ⇒  sensor = (1 − vy, 1 − vx)
-            func sensor(_ p: CGPoint) -> CGPoint {
-                uprightPortrait ? CGPoint(x: 1 - p.y, y: 1 - p.x) : CGPoint(x: p.x, y: 1 - p.y)
-            }
+            func sensor(_ p: CGPoint) -> CGPoint { HandVisionWorker.sensorPoint(p, orientation: orientation) }
             // Distances in real pixels (sensor space), normalized by the long edge as before.
             let longEdge = max(sensorW, sensorH)
             func pixels(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
@@ -68,29 +88,31 @@ final class HandVisionWorker: @unchecked Sendable {
 
             var hands: [HandSnapshot] = []
             for observation in results {
+                // Only the two fingertips are required: a hand held close to the camera often has its wrist
+                // out of frame, and that must not hide the cursor.
                 guard let thumb = try? observation.recognizedPoint(.thumbTip),
-                      let index = try? observation.recognizedPoint(.indexTip),
-                      let wrist = try? observation.recognizedPoint(.wrist),
-                      let middleMCP = try? observation.recognizedPoint(.middleMCP) else { continue }
-                let confidence = min(thumb.confidence, index.confidence, wrist.confidence, middleMCP.confidence)
+                      let index = try? observation.recognizedPoint(.indexTip) else { continue }
+                let confidence = min(thumb.confidence, index.confidence)
                 guard confidence > 0.3 else { continue }
+                let wristPoint = (try? observation.recognizedPoint(.wrist)).flatMap { $0.confidence > 0.3 ? $0 : nil }
+                let middleMCP = (try? observation.recognizedPoint(.middleMCP)).flatMap { $0.confidence > 0.3 ? $0 : nil }
 
-                let palm = max(pixels(wrist.location, middleMCP.location), 1)
                 let pinchDistance = Float(pixels(thumb.location, index.location) / longEdge)
+                let thumbS = sensor(thumb.location), indexS = sensor(index.location)
+                let mid = CGPoint(x: (thumbS.x + indexS.x) / 2, y: (thumbS.y + indexS.y) / 2)
 
                 var open = false
-                if pinchDistance > 0.10,
+                if pinchDistance > 0.10, let wrist = wristPoint, let middleMCP,
                    let middle = try? observation.recognizedPoint(.middleTip),
                    let ring = try? observation.recognizedPoint(.ringTip),
                    let little = try? observation.recognizedPoint(.littleTip),
                    min(middle.confidence, ring.confidence, little.confidence) > 0.3 {
+                    let palm = max(pixels(wrist.location, middleMCP.location), 1)
                     let tips = [index.location, middle.location, ring.location, little.location]
                     open = tips.allSatisfy { pixels($0, wrist.location) > palm * 1.55 }
                 }
-                let thumbS = sensor(thumb.location), indexS = sensor(index.location)
-                let mid = CGPoint(x: (thumbS.x + indexS.x) / 2, y: (thumbS.y + indexS.y) / 2)
                 hands.append(HandSnapshot(pinchPoint: mid, pinchDistance: pinchDistance, isOpenPalm: open,
-                                          wrist: sensor(wrist.location), confidence: confidence))
+                                          wrist: wristPoint.map { sensor($0.location) } ?? mid, confidence: confidence))
             }
             hands.sort { $0.wrist.x < $1.wrist.x }      // stable left/right identity
             completion(HandFrame(hands: hands, displayTransform: displayTransform, viewport: viewport, timestamp: timestamp))
@@ -146,7 +168,8 @@ struct OneEuroFilter2D {
     }
 }
 
-/// Air gestures from the back camera (Vision hand pose at 30 Hz on its own queue):
+/// Air gestures from the back camera (Vision hand pose at 15 Hz, fed straight from
+/// `ARSessionDelegate.session(_:didUpdate:)`, off the main thread):
 ///  • Air tap — quick pinch (thumb–index < 0.045)  → click buttons / links at the cursor
 ///  • Pinch + move                                 → drag a window by its bar, or scroll a page
 ///  • Pinch held still 0.45 s on a page            → grab and move the window (see `AppModel`)
@@ -199,20 +222,23 @@ final class HandGestureTracker {
     static let palmHold: TimeInterval = 0.8
     /// Screen points the pinching hand may wander before a tap becomes a drag.
     static let pinchDeadZone: CGFloat = 16
-    /// 30 Hz Vision pass on the back camera (60 fps), every other frame.
-    private let interval: TimeInterval = 1.0 / 30.0
+    /// 15 Hz Vision pass on the back camera (60 fps): every fourth frame.
+    private let interval: TimeInterval = 1.0 / 15.0
 
-    func submit(frame: ARFrame, viewportSize: CGSize) {
-        guard isEnabled, !inFlight, viewportSize.width > 0 else { return }
+    /// - Parameter orientation: the interface orientation of the view showing the camera, used both for the
+    ///   image orientation Vision sees and for `displayTransform` (sensor → screen).
+    func submit(frame: ARFrame, viewportSize: CGSize, orientation: UIInterfaceOrientation) {
+        guard isEnabled, !inFlight, viewportSize.width > 0, viewportSize.height > 0 else { return }
         let now = frame.timestamp
-        // Small tolerance so a 60 fps camera reliably yields every second frame (30 Hz).
+        // Small tolerance so a 60 fps camera reliably yields every fourth frame (15 Hz).
         guard now - lastSubmit >= interval * 0.9 else { return }
         lastSubmit = now
         inFlight = true
-        let transform = frame.displayTransform(for: .portrait, viewportSize: viewportSize)
+        let interface: UIInterfaceOrientation = orientation == .unknown ? .portrait : orientation
+        let transform = frame.displayTransform(for: interface, viewportSize: viewportSize)
         let box = UncheckedBox(frame.capturedImage)
-        worker.process(buffer: box, uprightPortrait: true, displayTransform: transform, viewport: viewportSize,
-                       timestamp: now) { [weak self] result in
+        worker.process(buffer: box, orientation: HandVisionWorker.imageOrientation(for: interface),
+                       displayTransform: transform, viewport: viewportSize, timestamp: now) { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }
                 self.inFlight = false

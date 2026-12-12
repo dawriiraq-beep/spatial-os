@@ -1,4 +1,5 @@
 @preconcurrency import ARKit
+@preconcurrency import AVFoundation
 import Observation
 import QuartzCore
 import RealityKit
@@ -52,6 +53,8 @@ final class AppModel {
     var gazeEnabled = true {
         didSet { ar.enableFaceGaze = gazeEnabled }
     }
+    /// Camera access was refused (or is restricted): the live room cannot be shown until it is allowed.
+    private(set) var cameraAccessDenied = false
     private(set) var glassesActive = false
     private(set) var vrActive = false
     private(set) var answerState: AnswerCardState?
@@ -74,6 +77,9 @@ final class AppModel {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var trackpadDragging = false
     @ObservationIgnored private var started = false
+    /// The Camera Control sliders run their own (input-less) AVCaptureSession; it is started only after
+    /// ARKit's camera is streaming so it can never contend with ARKit's capture at launch.
+    @ObservationIgnored private var cameraControlsStarted = false
     @ObservationIgnored private var dwellTarget: String?
     @ObservationIgnored private var dwellElapsed: Float = 0
     @ObservationIgnored private var dwellCooldownUntil: CFTimeInterval = 0
@@ -127,7 +133,17 @@ final class AppModel {
             if self.vrActive {
                 self.vr.process(frame: frame, immersion: self.environments.immersion)
             } else if let view = self.arView {
-                self.hands.submit(frame: frame, viewportSize: view.bounds.size)
+                // Straight from `session(_:didUpdate:)`: one Vision pass every 1/15 s, off the main thread.
+                let orientation = view.window?.windowScene?.interfaceOrientation ?? .portrait
+                self.hands.submit(frame: frame, viewportSize: view.bounds.size, orientation: orientation)
+            }
+        }
+        ar.onCameraLive = { [weak self] in
+            guard let self, !self.cameraControlsStarted else { return }
+            self.cameraControlsStarted = true
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .seconds(1.5))
+                self?.cameraControl.configureControls(depth: 1.6, immersionIndex: 0)
             }
         }
         ar.onReadyToRestoreLayout = { [weak self] in
@@ -293,18 +309,50 @@ final class AppModel {
         audio.start()
         glasses.startMonitoring()
         ar.enableFaceGaze = gazeEnabled
-        cameraControl.configureControls(depth: 1.6, immersionIndex: 0)
         UIDevice.current.isBatteryMonitoringEnabled = true
+        // Launch state: the live camera feed only — 0 % immersion, no 360° world, no grey backdrop.
         environments.resetToPassthrough()
         // The camera starts synchronously, before anything else is loaded (the saved room map follows in the
         // background and relocalizes the session when it arrives).
-        ar.start(restoringSavedMap: true)
+        startCameraWhenAuthorized()
         Task { [weak self] in
             let saved = await WorldMapStore.shared.loadWorkspaces()
             self?.workspaces = saved
         }
         driver.onTick = { [weak self] link in self?.tick(link) }
         driver.start()
+    }
+
+    /// Runs ARKit at once when camera access is granted; asks first when it was never asked; otherwise shows
+    /// the "camera access is off" card instead of an unexplained black screen.
+    private func startCameraWhenAuthorized() {
+        switch AVCaptureDevice.authorizationStatus(for: .video) {
+        case .authorized:
+            cameraAccessDenied = false
+            ar.start(restoringSavedMap: true)
+        case .notDetermined:
+            AVCaptureDevice.requestAccess(for: .video) { granted in
+                Task { @MainActor in
+                    let model = AppModel.shared
+                    if granted {
+                        model.cameraAccessDenied = false
+                        model.ar.start(restoringSavedMap: true)
+                    } else {
+                        model.cameraAccessDenied = true
+                    }
+                }
+            }
+        case .denied, .restricted:
+            cameraAccessDenied = true
+        @unknown default:
+            ar.start(restoringSavedMap: true)
+        }
+    }
+
+    /// "Open Settings" on the camera-access card.
+    func openCameraSettings() {
+        guard let url = URL(string: UIApplication.openSettingsURLString) else { return }
+        UIApplication.shared.open(url)
     }
 
     private func applyDebugOptions() {
@@ -320,6 +368,13 @@ final class AppModel {
             }
         case .active:
             audio.start()
+            guard started else { return }
+            if cameraAccessDenied {
+                // The user may have just allowed the camera in Settings.
+                if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { startCameraWhenAuthorized() }
+            } else if !arSuspended, !glassesActive, !vrActive, !showQRScanner {
+                ar.resumeAfterForeground(now: ProcessInfo.processInfo.systemUptime)
+            }
         default:
             break
         }

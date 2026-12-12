@@ -17,6 +17,8 @@ settings:
     TARGETED_DEVICE_FAMILY: "1"
     MARKETING_VERSION: "1.0.0"
     CURRENT_PROJECT_VERSION: "1"
+    # Short git hash shown by the in-app build badge; CI overrides it (and CURRENT_PROJECT_VERSION = commit count).
+    SOS_GIT_SHA: dev
     ENABLE_USER_SCRIPT_SANDBOXING: YES
     MTL_FAST_MATH: YES
     ENABLE_PREVIEWS: NO
@@ -80,6 +82,7 @@ targets:
         CFBundleName: SpatialOS
         CFBundleShortVersionString: "$(MARKETING_VERSION)"
         CFBundleVersion: "$(CURRENT_PROJECT_VERSION)"
+        SOSGitCommit: "$(SOS_GIT_SHA)"
         LSRequiresIPhoneOS: true
         UILaunchScreen: {}
         UIRequiredDeviceCapabilities:

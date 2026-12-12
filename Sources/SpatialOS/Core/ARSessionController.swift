@@ -54,11 +54,24 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     /// Watchdog patience: 3 s, doubling after every re-run that still produced no frame (a slow cold start is
     /// never restarted in a loop), back to 3 s as soon as a frame arrives.
     @ObservationIgnored private var watchdogTimeout: TimeInterval = 3
+    /// Face gaze (front camera), person segmentation and the LiDAR mesh are added only once the back camera is
+    /// live: every (re)start runs a lean world-tracking configuration first so the room is on screen at once.
+    @ObservationIgnored private var fullFeatures = false
+    /// Uptime of the first frame after the latest (re)start; nil until the camera delivers.
+    @ObservationIgnored private var firstFrameUptime: TimeInterval?
+    /// Session failures since launch: 1+ → no front-camera face gaze, 2+ → lean configuration only.
+    @ObservationIgnored private var failureCount = 0
+    /// Saved-map decision that arrived before the camera was live (applied when it is).
+    @ObservationIgnored private var deferredMap: (map: ARWorldMap?, exists: Bool, hadData: Bool)?
+    /// ARKit reported that camera access is denied.
+    private(set) var cameraDenied = false
     /// Camera format in use, e.g. "1920×1440 @ 60 fps" (shown by the status dot).
     private(set) var videoFormatText = "—"
 
     /// Called on every frame on the main actor (hand tracking input etc.).
     @ObservationIgnored var onFrame: (@MainActor (ARFrame) -> Void)?
+    /// Called on the first camera frame after every (re)start.
+    @ObservationIgnored var onCameraLive: (@MainActor () -> Void)?
     /// Called once tracking becomes normal after a (re)start so persisted windows can be restored.
     @ObservationIgnored var onReadyToRestoreLayout: (@MainActor () -> Void)?
 
@@ -73,15 +86,20 @@ final class ARSessionController: NSObject, ARSessionDelegate {
 
     // MARK: Session lifecycle
 
-    /// Starts (or resumes) the back camera immediately — the live room is on screen within the first frames.
-    /// With `restoringSavedMap` the saved ARWorldMap is read and unarchived off the main actor afterwards and,
-    /// if one exists, the session is re-run with it to relocalize (the camera keeps streaming meanwhile).
+    /// Starts (or resumes) the back camera immediately with a lean world-tracking configuration — the live
+    /// room is on screen within the first frames; face gaze, segmentation and the LiDAR mesh follow ~1 s later.
+    /// With `restoringSavedMap` the saved ARWorldMap is read and unarchived off the main actor meanwhile and,
+    /// if one exists, the session is re-run with it to relocalize once the camera is live.
     func start(restoringSavedMap: Bool) {
         relocalizeTask?.cancel()
         relocalizeTask = nil
+        deferredMap = nil
+        cameraDenied = false
         isRunning = true
         lastFrameUptime = ProcessInfo.processInfo.systemUptime
         isRelocalized = true
+        fullFeatures = false
+        firstFrameUptime = nil
         session.run(makeConfiguration(initialMap: nil), options: [])
         startAutosave()
         guard restoringSavedMap else {
@@ -103,7 +121,23 @@ final class ARSessionController: NSObject, ARSessionDelegate {
                 }.value
             }
             guard let self, !Task.isCancelled, self.isRunning else { return }
-            self.applyLoadedMap(box?.value, fileExists: exists, hadData: data != nil)
+            if self.fullFeatures {
+                self.applyLoadedMap(box?.value, fileExists: exists, hadData: data != nil)
+            } else {
+                self.deferredMap = (box?.value, exists, data != nil)
+            }
+        }
+    }
+
+    /// The camera has been live for a moment: switch to the full configuration (and relocalize into the
+    /// saved room if its map is ready).
+    private func enableFullFeatures() {
+        fullFeatures = true
+        if let pending = deferredMap {
+            deferredMap = nil
+            applyLoadedMap(pending.map, fileExists: pending.exists, hadData: pending.hadData)
+        } else if failureCount < 2 {
+            session.run(makeConfiguration(initialMap: nil), options: [])
         }
     }
 
@@ -123,6 +157,7 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     func pause() {
         relocalizeTask?.cancel()
         relocalizeTask = nil
+        deferredMap = nil
         autosaveTask?.cancel()
         isRunning = false
         session.pause()
@@ -134,11 +169,28 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         guard isRunning, now - lastFrameUptime > watchdogTimeout else { return false }
         lastFrameUptime = now
         watchdogTimeout = min(watchdogTimeout * 2, 24)
+        // Back to the lean configuration: the camera first, the extras once it streams again.
+        fullFeatures = false
+        firstFrameUptime = nil
         session.run(makeConfiguration(initialMap: nil), options: [])
         return true
     }
 
+    /// App returned to the foreground: if the camera has not delivered for a second, run it again now
+    /// instead of waiting for the watchdog.
+    func resumeAfterForeground(now: TimeInterval) {
+        guard isRunning, now - lastFrameUptime > 1 else { return }
+        lastFrameUptime = now
+        watchdogTimeout = 3
+        fullFeatures = false
+        firstFrameUptime = nil
+        session.run(makeConfiguration(initialMap: nil), options: [])
+    }
+
     func resetSpace() async {
+        relocalizeTask?.cancel()
+        relocalizeTask = nil
+        deferredMap = nil
         await WorldMapStore.shared.clear()
         hasSavedMap = false
         pendingRestore = false
@@ -171,12 +223,16 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         let format = config.videoFormat
         let text = "\(Int(format.imageResolution.width))×\(Int(format.imageResolution.height)) @ \(format.framesPerSecond) fps"
         if text != videoFormatText { videoFormatText = text }
+        config.initialWorldMap = initialMap
+        // Lean start: plain world tracking until the camera streams (and for good after two failures).
+        guard fullFeatures, failureCount < 2 else { return config }
         if reconstructionOn, ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             config.sceneReconstruction = .mesh
         }
         // Occlusion comes from the LiDAR mesh (RealityKit `.occlusion`); the per-frame `.sceneDepth` map is
         // not read anywhere, so it is not requested (saves a 60 Hz depth pipeline).
-        if enableFaceGaze, ARWorldTrackingConfiguration.supportsUserFaceTracking {
+        // The front camera is the first thing dropped if the session ever fails.
+        if enableFaceGaze, failureCount == 0, ARWorldTrackingConfiguration.supportsUserFaceTracking {
             config.userFaceTrackingEnabled = true
         }
         // Hands / people stay in front of virtual content and feed the VR person overlay.
@@ -185,7 +241,6 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentation) {
             config.frameSemantics.insert(.personSegmentation)
         }
-        config.initialWorldMap = initialMap
         return config
     }
 
@@ -255,7 +310,8 @@ final class ARSessionController: NSObject, ARSessionDelegate {
 
     nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
         let message = error.localizedDescription
-        MainActor.assumeIsolated { self.statusMessage = "AR error: \(message)" }
+        let code = (error as? ARError)?.code
+        MainActor.assumeIsolated { self.handleFailure(code: code, message: message) }
     }
 
     nonisolated func sessionWasInterrupted(_ session: ARSession) {
@@ -268,9 +324,34 @@ final class ARSessionController: NSObject, ARSessionDelegate {
 
     nonisolated func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
 
-    private func handle(frame: ARFrame) {
+    /// A failed session stops delivering frames. Camera denied → say so (no retry loop); anything else →
+    /// re-run with fewer extras (front camera off first, then lean world tracking only).
+    private func handleFailure(code: ARError.Code?, message: String) {
+        if code == .cameraUnauthorized {
+            cameraDenied = true
+            isRunning = false
+            statusMessage = "Camera access is off — allow it in Settings › SpatialOS › Camera."
+            return
+        }
+        failureCount += 1
+        statusMessage = "AR error: \(message) — restarting the camera."
+        guard isRunning else { return }
+        fullFeatures = false
+        firstFrameUptime = nil
         lastFrameUptime = ProcessInfo.processInfo.systemUptime
+        session.run(makeConfiguration(initialMap: nil), options: [])
+    }
+
+    private func handle(frame: ARFrame) {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        lastFrameUptime = uptime
         watchdogTimeout = 3
+        if firstFrameUptime == nil {
+            firstFrameUptime = uptime
+            onCameraLive?()
+        } else if !fullFeatures, let first = firstFrameUptime, uptime - first >= 1 {
+            enableFullFeatures()
+        }
         cameraTransform = frame.camera.transform
         lastCaptured = frame.capturedImage
         if let light = frame.lightEstimate {
@@ -323,7 +404,7 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     /// Keeps the LiDAR mesh updating only while the room is still being scanned, then freezes it; wakes
     /// it for ~8 s whenever the user walks more than 0.5 m from where it was frozen. Also off when hot.
     private func updateReconstructionPolicy(now: TimeInterval) {
-        guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else { return }
+        guard fullFeatures, failureCount < 2, ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else { return }
         let position = cameraTransform.translation
         let hot = ThermalGovernor.shared.level >= .serious
         if reconstructionOn {

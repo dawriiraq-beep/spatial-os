@@ -10,7 +10,8 @@ struct HUDView: View {
 
     var body: some View {
         @Bindable var model = model
-        // The air-hand cursor is a 3D ring in the scene (see `ReticleEntity`), not a 2D overlay.
+        // The air-hand cursor is drawn twice: a 3D ring in the scene where the hand ray lands (`ReticleEntity`)
+        // and a 2D screen ring over the fingertips (`HandCursorOverlay`, added by `RootView`).
         ZStack {
             HStack {
                 DepthBarView()

@@ -53,12 +53,12 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         return URL(string: string) ?? URL(fileURLWithPath: "/")
     }
 
-    /// CSS-pixel viewport the page is laid out in.
+    /// CSS-pixel viewport the page is laid out in — the hidden `WKWebView`'s real frame. Landscape apps use
+    /// 960×600 (snapshots and textures are then 1:1, ≤ 960 px wide); the portrait feeds keep their phone
+    /// shape so their mobile layouts are not squeezed into a landscape box.
     var viewport: CGSize {
         switch self {
-        case .youtube, .browser: return CGSize(width: 1280, height: 720)
-        case .maps: return CGSize(width: 1280, height: 800)
-        case .chatgpt, .whatsapp, .messenger: return CGSize(width: 1100, height: 760)
+        case .youtube, .browser, .maps, .chatgpt, .whatsapp, .messenger: return CGSize(width: 960, height: 600)
         case .tiktok, .instagram: return CGSize(width: 540, height: 960)
         case .x: return CGSize(width: 640, height: 960)
         }

@@ -7,13 +7,14 @@ import WebKit
 /// WebKit only paints — and only produces snapshots for — web views that are part of the active, visible
 /// window. A web view parked outside that tree (or inside a SwiftUI view that gets torn down / re-parented)
 /// stops rendering and its texture goes black. So this container lives directly in the app's key
-/// `UIWindow`, at index 0 behind the SwiftUI / ARView layer, with alpha 0.011 (the compositor still draws it,
-/// the eye cannot see it) and touches disabled. Every web view inside keeps its real CSS-pixel size and full
-/// opacity; the container's own scale transform keeps all of them inside the screen so WebKit treats every
-/// tile as exposed.
+/// `UIWindow`, at index 0 behind the SwiftUI / ARView layer, with alpha 0.02 (the compositor still draws it,
+/// the eye cannot see it) and touches disabled. Every web view inside keeps its real CSS-pixel frame
+/// (960×600 for landscape apps) at full opacity of its own — the 0.02 lives on this one level only, so a
+/// snapshot of the web view's layer is never multiplied down to near-black. The container's scale transform
+/// keeps all of them inside the screen so WebKit treats every tile as exposed.
 @MainActor
 final class WebHostContainer: UIView {
-    static let canvas = CGSize(width: 1280, height: 1000)
+    static let canvas = CGSize(width: 960, height: 960)
     static let shared = WebHostContainer(frame: CGRect(origin: .zero, size: WebHostContainer.canvas))
 
     override init(frame: CGRect) {
@@ -29,7 +30,7 @@ final class WebHostContainer: UIView {
     private func configure() {
         backgroundColor = .clear
         isOpaque = false
-        alpha = 0.011
+        alpha = 0.02
         isUserInteractionEnabled = false
         clipsToBounds = false
         accessibilityElementsHidden = true
@@ -66,6 +67,7 @@ final class WebHostContainer: UIView {
         webView.frame = CGRect(origin: .zero, size: size)
         webView.alpha = 1
         webView.isHidden = false
+        webView.isUserInteractionEnabled = false
         addSubview(webView)
         ensureInstalled()
     }
@@ -83,12 +85,12 @@ final class WebHostContainer: UIView {
     }
 }
 
-/// Independent 30 Hz clock for web capture. It is decoupled from the 120 Hz render / touch display link:
+/// Independent 15 Hz clock for web capture. It is decoupled from the 120 Hz render / touch display link:
 /// the touch loop never waits for a web frame, and web capture never runs inside a render tick.
 ///
-/// Focus-based schedule: only the active window is captured at 30 fps (≤ 1280×720). All other windows run
-/// at 4 fps (≤ 960×540), and at most one background capture starts per tick (round-robin), so ten open
-/// pages cost about as much as one.
+/// Focus-based schedule: only the active window is captured at 15 fps (≤ 960 px wide). All other windows run
+/// at 2 fps (0.75 of that size), and at most one background capture starts per tick (round-robin), so ten
+/// open pages cost about as much as one.
 @MainActor
 final class WebFramePump: NSObject {
     static let shared = WebFramePump()
@@ -112,7 +114,7 @@ final class WebFramePump: NSObject {
     private func startIfNeeded() {
         guard link == nil else { return }
         let link = CADisplayLink(target: self, selector: #selector(step(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 15, preferred: 15)
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -125,7 +127,7 @@ final class WebFramePump: NSObject {
     @objc private func step(_ link: CADisplayLink) {
         guard UIApplication.shared.applicationState != .background else { return }
         ticks += 1
-        if ticks % 15 == 1 { WebHostContainer.shared.ensureInstalled() }
+        if ticks % 8 == 1 { WebHostContainer.shared.ensureInstalled() }
         let now = link.timestamp
         let all = clients.allObjects
         guard !all.isEmpty else { return }
