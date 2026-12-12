@@ -73,3 +73,25 @@ func faceRotation(from position: SIMD3<Float>, toward target: SIMD3<Float>) -> s
     let y = simd_cross(z, x)
     return simd_quatf(simd_float3x3(columns: (x, y, z)))
 }
+
+/// Critically damped spring ("smooth damp"): reaches `target` without overshoot or jitter.
+func smoothDamp(_ current: SIMD3<Float>, _ target: SIMD3<Float>, velocity: inout SIMD3<Float>,
+                smoothTime: Float, dt: Float) -> SIMD3<Float> {
+    let omega = 2 / max(smoothTime, 0.0001)
+    let x = omega * dt
+    let decay = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x)
+    let change = current - target
+    let temp = (velocity + omega * change) * dt
+    velocity = (velocity - omega * temp) * decay
+    return target + (change + temp) * decay
+}
+
+func smoothDamp(_ current: Float, _ target: Float, velocity: inout Float, smoothTime: Float, dt: Float) -> Float {
+    let omega = 2 / max(smoothTime, 0.0001)
+    let x = omega * dt
+    let decay = 1 / (1 + x + 0.48 * x * x + 0.235 * x * x * x)
+    let change = current - target
+    let temp = (velocity + omega * change) * dt
+    velocity = (velocity - omega * temp) * decay
+    return target + (change + temp) * decay
+}

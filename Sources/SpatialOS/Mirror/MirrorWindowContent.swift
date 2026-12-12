@@ -15,7 +15,7 @@ final class MirrorWindowContent: WindowContent {
     let canGoForward = false
     let persistedURL: String? = nil
 
-    var controls: [WindowControl] { [.keyboard, .trackpad, .smaller, .larger, .cinema, .close] }
+    var controls: [WindowControl] { [.keyboard, .trackpad, .recenter, .smaller, .larger, .close] }
 
     private weak var session: MirrorSession?
     private let client: MirrorClient

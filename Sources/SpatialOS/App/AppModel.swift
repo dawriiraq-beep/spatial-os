@@ -77,7 +77,14 @@ final class AppModel {
     @ObservationIgnored private var dwellCooldownUntil: CFTimeInterval = 0
     @ObservationIgnored private var occlusionEnabled = true
     @ObservationIgnored private var preVRHandsEnabled = true
-    static let dwellDuration: Float = 1.2
+    static let dwellDuration: Float = 1.5
+    @ObservationIgnored private let motionHead = MotionHeadTracker()
+    @ObservationIgnored private let thermal = ThermalGovernor.shared
+    @ObservationIgnored private var arPausedForImmersion = false
+    @ObservationIgnored private var windowAnchors: [UUID: UUID] = [:]   // anchor id → window id
+    @ObservationIgnored private var lastPanelHit: PanelHit?
+    @ObservationIgnored private var lastWindowHit: WindowHit?
+    private(set) var trackingFrozen = false
     @ObservationIgnored private var cachedControlCenter: ControlCenterState?
     @ObservationIgnored private var cachedControlCenterTime: CFTimeInterval = 0
     @ObservationIgnored private var keyboardHighlight: String?
@@ -186,8 +193,30 @@ final class AppModel {
             self.announce(pinned ? "\(w.title) pinned" : "\(w.title) unpinned")
         }
         cameraControl.onNudge = { [weak self] direction in
-            guard let self, let id = self.windows.focusedWindow?.id else { return }
+            guard let self else { return }
+            // Inside the headset the volume buttons are an instant click on whatever you are looking at.
+            if self.vrActive { self.clickAtGaze(); return }
+            guard let id = self.windows.focusedWindow?.id else { return }
             self.windows.nudgeDistance(id, by: Float(direction) * 0.2, viewer: self.currentViewer)
+        }
+
+        windows.onWindowSettled = { [weak self] window in self?.reanchor(window) }
+        windows.onWindowRemoved = { [weak self] window in
+            guard let self, let anchor = window.anchorIdentifier else { return }
+            self.ar.removeAnchor(anchor)
+            self.windowAnchors[anchor] = nil
+        }
+        ar.onWindowAnchorsUpdated = { [weak self] updates in
+            guard let self, !self.trackingFrozen else { return }
+            for (anchorID, transform) in updates {
+                guard let windowID = self.windowAnchors[anchorID], let w = self.windows.window(windowID),
+                      self.windows.activeWindowID != windowID else { continue }
+                let position = transform.translation
+                if simd_distance(position, w.targetPosition) > 0.002 {
+                    w.targetPosition = position
+                    w.targetOrientation = simd_quatf(transform)
+                }
+            }
         }
 
         glasses.onConnected = { [weak self] controller in self?.enterGlassesMode(controller) }
@@ -246,7 +275,67 @@ final class AppModel {
     // MARK: Viewer
 
     var currentViewer: ViewerPose {
-        glassesActive ? glassesViewer : ViewerPose(transform: ar.cameraTransform)
+        if glassesActive { return glassesViewer }
+        if arPausedForImmersion { return ViewerPose(transform: motionHead.pose) }
+        return ViewerPose(transform: ar.cameraTransform)
+    }
+
+    // MARK: Anchors, tracking freeze, power
+
+    /// Locks a window to the real room with an ARAnchor (replaced whenever the window settles).
+    private func reanchor(_ window: SpatialWindow) {
+        guard !vrActive, !glassesActive, !arPausedForImmersion else { return }
+        if let old = window.anchorIdentifier {
+            ar.removeAnchor(old)
+            windowAnchors[old] = nil
+        }
+        let transform = simd_float4x4(translation: window.targetPosition, rotation: window.targetOrientation)
+        let id = ar.addAnchor(transform: transform)
+        window.anchorIdentifier = id
+        windowAnchors[id] = window.id
+    }
+
+    /// ARKit .limited / .relocalizing → hold every window exactly where it is (no anchor corrections,
+    /// no dragging) until tracking is normal again.
+    private func updateTrackingFreeze() {
+        let frozen = ar.hasHadNormalTracking && !ar.trackingNormal && !vrActive && !glassesActive && !arPausedForImmersion
+        if frozen != trackingFrozen {
+            trackingFrozen = frozen
+            windows.isFrozen = frozen
+        }
+    }
+
+    /// Fully immersive worlds / VR do not need the camera or LiDAR: pause ARKit and track the head with
+    /// the gyroscope (≈45 % less heat), resume when immersion drops.
+    private func updatePowerPolicy() {
+        let full = environments.current != nil && environments.immersion >= 0.95
+        if full, !arPausedForImmersion, !glassesActive, ar.hasHadNormalTracking {
+            arPausedForImmersion = true
+            motionHead.start(from: ar.cameraTransform)
+            ar.pause()
+            hands.reset()
+        } else if arPausedForImmersion, !full && environments.immersion < 0.88 || environments.current == nil {
+            arPausedForImmersion = false
+            motionHead.stop()
+            Task { await ar.start(restoringSavedMap: false) }
+        }
+    }
+
+    /// Instant click at the current gaze target (volume buttons in VR).
+    private func clickAtGaze() {
+        haptics.play(.tap)
+        audio.playUI(.glassClick, at: lastPanelHit?.point ?? lastWindowHit?.point ?? currentViewer.position)
+        if let ph = lastPanelHit, let button = ph.button {
+            handlePanelButton(panel: ph.panel.id, button: button.id)
+        } else if let wh = lastWindowHit, let w = windows.window(wh.windowID) {
+            switch wh.region {
+            case .bar(let control?): windows.perform(control, on: w.id, viewer: currentViewer)
+            case .content:
+                w.content.pointerBegan(u: wh.u, v: wh.v)
+                w.content.pointerEnded(u: wh.u, v: wh.v, cancelled: false)
+            default: break
+            }
+        }
     }
 
     // MARK: Frame tick (120 Hz)
@@ -268,6 +357,13 @@ final class AppModel {
         let k = smoothingFactor(rate: 2, dt: dt)
         smoothedLighting = RoomLighting(ambient: lerp(smoothedLighting.ambient, target.ambient, k),
                                         warmth: lerp(smoothedLighting.warmth, target.warmth, k))
+        driver.setMaximumFramesPerSecond(thermal.maxFramesPerSecond)
+        updateTrackingFreeze()
+        updatePowerPolicy()
+        // Worlds tint the window glass with their own ambient light.
+        let world = environments.lightingInfluence
+        let lighting = RoomLighting(ambient: lerp(smoothedLighting.ambient, world.ambient, world.weight),
+                                    warmth: lerp(smoothedLighting.warmth, world.warmth, world.weight))
 
         let ray = hoverRay(viewer: viewer, dt: dt)
         let envState = environments.update(dt: dt, now: now, viewer: viewer.position, windows: windows.windows,
@@ -277,12 +373,14 @@ final class AppModel {
         panels.update(dt: dt, now: now, viewer: viewer, state: panelState(now: now))
         let panelHit = panelInteractionEnabled ? panels.hit(ray) : nil
         let windowHit = windows.nearestHit(ray)
+        lastWindowHit = windowHit
         let panelWins = panelHit != nil && panelHit!.distance <= (windowHit?.distance ?? .greatestFiniteMagnitude)
+        lastPanelHit = panelWins ? panelHit : nil
         for p in panels.all { p.hoverGlow += (((panelWins && panelHit?.panel === p) ? 1 : 0) - p.hoverGlow) * 0.2 }
         keyboardHighlight = (panelWins && panelHit?.panel === panels.keyboard) ? panelHit?.button?.id : nil
         let dwell = updateDwell(dt: dt, now: now, panelHit: panelWins ? panelHit : nil, windowHit: windowHit)
 
-        windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: ray, lighting: smoothedLighting,
+        windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: ray, lighting: lighting,
                      panels: panels.all, environment: envState, dwell: dwell,
                      reticleScale: vrActive ? 1.5 : 1, reticleOverride: panelWins ? panelHit?.point : nil)
         if vrActive { vr.setViewer(viewer) }
@@ -405,17 +503,18 @@ final class AppModel {
         case ("answer", "close"):
             panels.hideAnswer()
             assistant.stopSpeaking()
+        case ("dock", "apps"): toggleLauncher()
+        case ("dock", "ipd"):
+            if panels.calibration.opacity > 0.3 { panels.hideCalibration() } else { panels.showCalibration(until: CACurrentMediaTime() + 30) }
+        case ("dock", _) where button.hasPrefix("open:"):
+            if let service = WebService(rawValue: String(button.dropFirst(5))) { open(service) }
         case ("answer", "type"): presentAssistantKeyboard()
         case ("keyboard", _): textInput.handleKey(button)
         case ("launcher", "close"): panels.wantsLauncher = false
         case ("launcher", "page-"): appLauncher.previousPage()
         case ("launcher", "page+"): appLauncher.nextPage()
-        case ("launcher", "open3d"):
-            if let app = appLauncher.selected { openInGlasses(app) }
-        case ("launcher", "native"):
-            if let app = appLauncher.selected { appLauncher.openNative(app) }
         case ("launcher", _) where button.hasPrefix("app:"):
-            appLauncher.select(id: String(button.dropFirst(4)))
+            if let app = appLauncher.app(id: String(button.dropFirst(4))) { openInGlasses(app) }
         case ("answer", "speak"):
             if assistant.phase == .speaking { assistant.stopSpeaking() } else { assistant.speak(assistant.answer) }
         default: break
@@ -628,7 +727,6 @@ final class AppModel {
 
     func toggleLauncher() {
         panels.wantsLauncher.toggle()
-        if panels.wantsLauncher { appLauncher.refresh() }
         haptics.play(.snap)
     }
 
@@ -638,20 +736,16 @@ final class AppModel {
         audio.playUI(.glassClick, at: currentViewer.position + currentViewer.forward * 0.6)
     }
 
-    /// Opens an installed app's web version as a floating glass window inside the current scene.
+    /// Opens an app as an embedded 3D web window inside the current scene (never leaves SpatialOS).
     func openInGlasses(_ app: DeviceApp) {
         do {
             if let service = app.service {
                 try windows.openWeb(service, viewer: currentViewer)
             } else if let web = app.webURL, let url = URL(string: web) {
                 try windows.openWeb(.browser, url: url, viewer: currentViewer)
-            } else {
-                announce("\(app.name) has no web version — opening the native app instead")
-                appLauncher.openNative(app)
-                return
             }
             panels.wantsLauncher = false
-            announce("\(app.name) opened as a 3D window")
+            announce("\(app.name) opened")
         } catch {
             haptics.play(.error)
             announce("Could not open \(app.name): \(error.localizedDescription)")

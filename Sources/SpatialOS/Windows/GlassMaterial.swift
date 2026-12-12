@@ -1,3 +1,4 @@
+import CoreGraphics
 import Metal
 import RealityKit
 import simd
@@ -23,6 +24,24 @@ enum GlassMaterial {
         material.custom.texture = .init(texture)
         material.custom.value = parameters(focus: 0, ambient: 1, warmth: 0, aspect: aspect, barMode: barMode)
         return material
+    }
+
+    private static var cachedWhite: TextureResource?
+
+    /// 8×8 opaque white texture (grab pill).
+    static func whiteTexture() throws -> TextureResource {
+        if let t = cachedWhite { return t }
+        let space = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(data: nil, width: 8, height: 8, bitsPerComponent: 8, bytesPerRow: 0, space: space,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw GlassMaterialError.shaderLibraryUnavailable
+        }
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: 8, height: 8))
+        guard let image = ctx.makeImage() else { throw GlassMaterialError.shaderLibraryUnavailable }
+        let texture = try TextureResource(image: image, withName: nil, options: .init(semantic: .raw))
+        cachedWhite = texture
+        return texture
     }
 
     static func makeReticle() throws -> CustomMaterial {

@@ -72,7 +72,7 @@ void glassSurface(realitykit::surface_parameters params)
     // Normalised panel space: height == 1, width == aspect.
     float2 p = (tuv - 0.5) * float2(aspect, 1.0);
     float2 half_size = float2(aspect, 1.0) * 0.5;
-    float radius = isPanel ? 0.06 : (isBar ? 0.5 : 0.045);
+    float radius = isPanel ? 0.06 : (isBar ? 0.5 : 0.075);   // soft ~32 pt corners
     float d = sdRoundedBox(p, half_size, radius);
 
     // Antialiased silhouette.
@@ -115,7 +115,7 @@ void glassSurface(realitykit::surface_parameters params)
 
     // ------- Window panel -------
     // Bezel: outer ring of frosted glass around the live content.
-    float bezel = 0.032;
+    float bezel = 0.003;   // no visible grey frame: content runs to the glass edge
     float bezelMask = smoothstep(-bezel - 0.006, -bezel + 0.006, d);   // 0 in content, 1 on bezel
     float contentMask = (1.0 - bezelMask) * inside;
     float bezelAlpha = bezelMask * inside;
@@ -140,10 +140,15 @@ void glassSurface(realitykit::surface_parameters params)
     float idleRim = glow * 0.22 * (0.4 + fresnel);
 
     float3 glowColor = mix(float3(0.45, 0.78, 1.0), roomTint, 0.35);
-    float3 bezelColor = roomTint * (0.10 + 0.14 * roomLight) + float3(0.02);
+    // Thin specular rim (~0.5 pt): brighter on the top-left, tinted by the room light.
+    float rimThin = smoothstep(0.0065, 0.0, edgeDist) * inside;
+    float rimAngle = 0.5 + 0.5 * dot(normalize(p + float2(1e-4)), float2(-0.7, 0.7));
+    float3 rimColor = mix(float3(0.55, 0.75, 1.0), float3(1.0), rimAngle) * mix(float3(1.0), roomTint, 0.35);
+    float3 bezelColor = roomTint * 0.02;
     float3 emissive = content * contentMask
                     + bezelColor * bezelAlpha * (0.55 + 0.45 * grain)
-                    + glowColor * (focusGlow * 1.8 + idleRim) ;
+                    + glowColor * (focusGlow * 1.8 + idleRim)
+                    + rimColor * rimThin * (0.50 + 0.55 * focus + 0.3 * rimAngle) * roomLight;
 
     float alpha = contentMask + bezelAlpha * frost + glow * (0.35 + focus * 0.5);
     alpha = clamp(alpha, 0.0, 1.0) * inside;

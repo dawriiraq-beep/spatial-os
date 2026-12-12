@@ -2,7 +2,7 @@ import Foundation
 import simd
 
 enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
-    case youtube, tiktok, instagram, x, browser
+    case youtube, tiktok, instagram, x, browser, chatgpt, whatsapp
 
     var id: String { rawValue }
 
@@ -13,6 +13,8 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         case .instagram: return "Instagram"
         case .x: return "X"
         case .browser: return "Browser"
+        case .chatgpt: return "ChatGPT"
+        case .whatsapp: return "WhatsApp"
         }
     }
 
@@ -23,6 +25,8 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         case .instagram: return "camera.circle.fill"
         case .x: return "at"
         case .browser: return "safari.fill"
+        case .chatgpt: return "sparkles"
+        case .whatsapp: return "message.fill"
         }
     }
 
@@ -33,6 +37,8 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         case .instagram: return URL(string: "https://www.instagram.com")!
         case .x: return URL(string: "https://x.com")!
         case .browser: return URL(string: "https://www.google.com")!
+        case .chatgpt: return URL(string: "https://chatgpt.com")!
+        case .whatsapp: return URL(string: "https://web.whatsapp.com")!
         }
     }
 
@@ -40,6 +46,7 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
     var viewport: CGSize {
         switch self {
         case .youtube, .browser: return CGSize(width: 1280, height: 720)
+        case .chatgpt, .whatsapp: return CGSize(width: 1100, height: 760)
         case .tiktok, .instagram: return CGSize(width: 540, height: 960)
         case .x: return CGSize(width: 640, height: 960)
         }
@@ -47,15 +54,24 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
 
     var prefersDesktop: Bool {
         switch self {
-        case .youtube, .browser: return true
+        case .youtube, .browser, .chatgpt, .whatsapp: return true
         case .tiktok, .instagram, .x: return false
         }
+    }
+
+    /// Desktop Safari or iPhone Safari identity, chosen per service (WhatsApp Web / ChatGPT need desktop).
+    var userAgent: String {
+        if prefersDesktop {
+            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+        }
+        return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
     }
 
     /// Default panel width in meters.
     var defaultWidth: Float {
         switch self {
         case .youtube, .browser: return 0.96
+        case .chatgpt, .whatsapp: return 0.92
         case .tiktok, .instagram, .x: return 0.52
         }
     }
@@ -74,7 +90,7 @@ enum WindowKind: Sendable, Equatable {
 }
 
 enum WindowControl: String, Sendable, CaseIterable, Hashable {
-    case back, forward, reload, smaller, larger, cinema, close, keyboard, trackpad
+    case back, forward, reload, smaller, larger, cinema, close, keyboard, trackpad, recenter
 
     var symbol: String {
         switch self {
@@ -87,6 +103,7 @@ enum WindowControl: String, Sendable, CaseIterable, Hashable {
         case .close: return "xmark"
         case .keyboard: return "keyboard"
         case .trackpad: return "rectangle.and.hand.point.up.left.filled"
+        case .recenter: return "scope"
         }
     }
 }
@@ -94,6 +111,8 @@ enum WindowControl: String, Sendable, CaseIterable, Hashable {
 enum HitRegion: Sendable, Equatable {
     case content
     case bezel
+    /// Wide white grab pill under the control capsule (drag handle).
+    case grab
     case bar(WindowControl?)
 }
 
@@ -135,6 +154,10 @@ final class SpatialWindow: Identifiable {
     var attention: Float = 0           // smoothed audio attention 0…1
     var lastInteraction: CFTimeInterval = 0
     var lastAppliedParams = SIMD4<Float>(repeating: -999)
+    var velocity = SIMD3<Float>.zero
+    var scaleVelocity: Float = 0
+    /// ARAnchor that keeps this window locked to the real room (set by AppModel).
+    var anchorIdentifier: UUID?
 
     init(id: UUID = UUID(), kind: WindowKind, content: WindowContent, width: Float,
          position: SIMD3<Float>, orientation: simd_quatf) {
@@ -198,6 +221,10 @@ final class SpatialWindow: Identifiable {
         SIMD3<Float>(0, -(geometry.height / 2) - ControlBarLayout.gap - ControlBarLayout.height / 2, 0.012)
     }
 
+    var grabLocalCenter: SIMD3<Float> {
+        SIMD3<Float>(0, barLocalCenter.y - ControlBarLayout.height / 2 - 0.05, 0.012)
+    }
+
     func hit(_ ray: Ray) -> WindowHit? {
         let inv = simd_inverse(orientation)
         let localOrigin = (inv.act(ray.origin - position)) / scale
@@ -205,7 +232,7 @@ final class SpatialWindow: Identifiable {
 
         var best: WindowHit?
         if let h = geometry.intersect(origin: localOrigin, direction: localDir) {
-            let bezelFraction: Float = 0.032
+            let bezelFraction: Float = 0.05      // generous invisible edge handle
             let edgeU = min(h.u, 1 - h.u) * geometry.aspect
             let edgeV = min(h.v, 1 - h.v)
             let region: HitRegion = min(edgeU, edgeV) < bezelFraction ? .bezel : .content
@@ -222,6 +249,14 @@ final class SpatialWindow: Identifiable {
             let idx = ControlBarLayout.slotIndex(forU: bh.u, count: controls.count)
             let control = idx.map { controls[$0] }
             best = WindowHit(windowID: id, distance: bh.t, point: ray.point(at: bh.t), u: bh.u, v: bh.v, region: .bar(control))
+        }
+
+        // Grab pill: large forgiving hit box.
+        let go = localOrigin - grabLocalCenter
+        if let gh = WindowGeometry.intersectPlane(origin: go, direction: localDir,
+                                                  width: ControlBarLayout.grabHitWidth, height: ControlBarLayout.grabHitHeight),
+           best == nil || gh.t < (best?.distance ?? .greatestFiniteMagnitude) {
+            best = WindowHit(windowID: id, distance: gh.t, point: ray.point(at: gh.t), u: gh.u, v: gh.v, region: .grab)
         }
         return best
     }

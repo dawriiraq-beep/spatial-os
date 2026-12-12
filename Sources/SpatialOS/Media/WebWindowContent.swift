@@ -17,7 +17,7 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     private(set) var canGoForward = false
 
     var controls: [WindowControl] {
-        [.back, .forward, .reload, .keyboard, .smaller, .larger, .cinema, .close]
+        [.back, .reload, .keyboard, .recenter, .smaller, .larger, .close]
     }
 
     var persistedURL: String? { webView.url?.absoluteString }
@@ -50,6 +50,9 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         config.allowsPictureInPictureMediaPlayback = false
         config.defaultWebpagePreferences.preferredContentMode = service.prefersDesktop ? .desktop : .mobile
         config.defaultWebpagePreferences.allowsContentJavaScript = true
+        // Persistent cookies / logins shared by every window.
+        config.websiteDataStore = WKWebsiteDataStore.default()
+        config.applicationNameForUserAgent = nil
 
         let view = WKWebView(frame: CGRect(origin: .zero, size: service.viewport), configuration: config)
         view.isOpaque = true
@@ -58,6 +61,7 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         view.scrollView.contentInsetAdjustmentBehavior = .never
         view.allowsBackForwardNavigationGestures = false
         view.allowsLinkPreview = false
+        view.customUserAgent = service.userAgent
         self.webView = view
 
         self.texture = try LiveTexture(width: Int(service.viewport.width * 2), height: Int(service.viewport.height * 2))
@@ -95,7 +99,9 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
             applyGain()
         }
 
-        let interval: CFTimeInterval = isFocused ? 1.0 / 30.0 : 1.0 / 6.0
+        let governor = ThermalGovernor.shared
+        let interval: CFTimeInterval = 1.0 / (isFocused ? governor.focusedWebFPS : governor.backgroundWebFPS)
+        let renderScale = isFocused ? 2.0 : 2.0 * governor.inactiveResolutionScale
         guard now - lastSnapshot >= interval, !snapshotInFlight else { return }
         lastSnapshot = now
         snapshotInFlight = true
@@ -103,7 +109,7 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         if videoPlaying {
             // Hardware video layers are only captured by drawHierarchy.
             let format = UIGraphicsImageRendererFormat()
-            format.scale = 2
+            format.scale = CGFloat(renderScale)
             format.opaque = true
             let renderer = UIGraphicsImageRenderer(size: viewport, format: format)
             let image = renderer.image { _ in
@@ -116,7 +122,7 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
 
         let config = WKSnapshotConfiguration()
         let screenScale = max(webView.traitCollection.displayScale, 1)
-        config.snapshotWidth = NSNumber(value: Double(viewport.width * 2 / screenScale))
+        config.snapshotWidth = NSNumber(value: Double(viewport.width) * renderScale / Double(screenScale))
         config.afterScreenUpdates = false
         Task { [weak self] in
             guard let self else { return }

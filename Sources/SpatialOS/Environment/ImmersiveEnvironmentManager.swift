@@ -57,10 +57,37 @@ final class ImmersiveEnvironmentManager {
     var isImmersed: Bool { current != nil && immersion > 0.02 }
     var percentText: String { "\(Int((immersionTarget * 100).rounded()))%" }
 
+    @ObservationIgnored private var pending: ImmersiveEnvironment?
+    @ObservationIgnored private var resumeTarget: Float = 0.85
+
+    /// Switches world. When another world is already showing, it fades out, then the new one fades in.
     func select(_ environment: ImmersiveEnvironment?) {
-        current = environment
-        if environment != nil && immersionTarget < 0.05 { immersionTarget = 0.85 }
-        if environment == nil { immersionTarget = 0 }
+        guard let environment else {
+            pending = nil
+            current = nil
+            immersionTarget = 0
+            return
+        }
+        if let c = current, c != environment, immersion > 0.08 {
+            resumeTarget = immersionTarget > 0.05 ? immersionTarget : 0.85
+            pending = environment
+            immersionTarget = 0
+        } else {
+            current = environment
+            if immersionTarget < 0.05 { immersionTarget = 0.85 }
+        }
+    }
+
+    /// Per-world light colour influence on window glass (blended in by the immersion level).
+    var lightingInfluence: (ambient: Float, warmth: Float, weight: Float) {
+        let weight = clamp(immersion * 1.3, 0, 1)
+        switch current {
+        case .imax: return (clamp(0.25 + (ambient.x + ambient.y + ambient.z) * 0.6, 0.2, 1.4), 0.1, weight)
+        case .mountain: return (0.35, -0.85, weight)
+        case .nebula: return (0.55, -0.35, weight)
+        case .garden: return (0.55, 0.05, weight)
+        case nil: return (1, 0, 0)
+        }
     }
 
     func setImmersion(_ value: Float) {
@@ -81,7 +108,12 @@ final class ImmersiveEnvironmentManager {
 
     func update(dt: Float, now: CFTimeInterval, viewer: SIMD3<Float>, windows: [SpatialWindow],
                 focusedID: UUID?, pointerRay: Ray) -> EnvironmentState {
-        immersion += (immersionTarget - immersion) * smoothingFactor(rate: 5, dt: dt)
+        immersion += (immersionTarget - immersion) * smoothingFactor(rate: 3.2, dt: dt)
+        if let next = pending, immersion < 0.04 {
+            current = next
+            pending = nil
+            immersionTarget = resumeTarget
+        }
 
         // Light spill: follow the average colour of the window being watched.
         let source = windows.first { $0.id == focusedID } ?? windows.last

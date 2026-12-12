@@ -17,6 +17,13 @@ final class DisplayLinkDriver: NSObject {
         self.link = link
     }
 
+    /// Thermal throttling: lowers the display-link ceiling (120 → 90 → 60 → 30 fps).
+    func setMaximumFramesPerSecond(_ fps: Int) {
+        guard fps != targetFramesPerSecond else { return }
+        targetFramesPerSecond = fps
+        link?.preferredFrameRateRange = CAFrameRateRange(minimum: Float(min(30, fps)), maximum: Float(fps), preferred: Float(fps))
+    }
+
     func stop() {
         link?.invalidate()
         link = nil

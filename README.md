@@ -44,7 +44,7 @@ Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` /
 ## VR headset, worlds & assistant (Phase 7)
 
 * **VR Mode** (dock): landscape side-by-side stereo for a phone-in-headset viewer. Calibrate IPD (55–72 mm) and
-  lens correction on the floating bar, then control everything hands-free: look at a button for 1.2 s (ring fills,
+  lens correction on the floating bar, then control everything hands-free: look at a button for 1.5 s (ring fills,
   glass click + haptic). Look down for the Control Center (apps, worlds, assistant, clock, battery, notifications).
 * **Worlds**: IMAX hall, night summit with aurora, cosmic nebula, rainy zen garden. Immersion Dial 0–100 %
   (HUD knob, Control Center, or Camera Control picker). Hands and people stay visible via ARKit segmentation.
@@ -57,7 +57,7 @@ Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` /
 
 * **Air gestures** (back camera, 25 Hz): pinch = click (glass click + haptic); pinch + move = drag a window, or
   resize it by dragging a corner; open palm for 0.8 s = toggle the control center; pinch with both hands and move
-  them apart / together = scale the window. With no hand in view, gaze dwell (1.2 s) takes over for panels.
+  them apart / together = scale the window. With no hand in view, gaze dwell takes over for panels.
 * **3D glass keyboard**: curved panel in the scene (visible in both VR eyes). English / عربي / 123, space, delete,
   return / search, dictation. Press by pinch, touch or 0.7 s gaze. Feeds the browser address bar, web pages,
   the PC and the Vision Co-Pilot.
@@ -80,3 +80,12 @@ Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` /
 * ARKit and the QR scanner both need the camera, so the AR session pauses while scanning.
 * Glasses mode has no head tracking (the phone is not on your head); use the trackpad's turn / recenter keys.
 * DRM video (Netflix etc.) does not render through snapshot textures.
+
+## Phase 9 notes
+
+* Apps (YouTube, Instagram, TikTok, X, Browser, ChatGPT, WhatsApp Web …) always open as embedded 3D web windows
+  with persistent logins; nothing launches external apps.
+* Windows are tied to ARAnchors; when ARKit reports limited tracking they are frozen until it recovers.
+* When a world reaches ~100 % immersion the camera / LiDAR / ARKit pause and the gyroscope drives the view
+  (cooler, longer battery). Lower the dial to resume AR. Thermal state throttles frame rate, web rendering and particles.
+* Volume buttons act as an instant click while the phone is in the headset (VR mode).

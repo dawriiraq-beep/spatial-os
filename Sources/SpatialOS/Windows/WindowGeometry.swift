@@ -129,6 +129,10 @@ enum ControlBarLayout {
     static let slotsStart: Float = 0.29
     static let slotsEnd: Float = 0.985
     static let pixelSize = CGSize(width: 1800, height: 180)
+    static let grabWidth: Float = 0.34
+    static let grabHeight: Float = 0.026
+    static let grabHitWidth: Float = 0.75
+    static let grabHitHeight: Float = 0.10
 
     static func slotIndex(forU u: Float, count: Int) -> Int? {
         guard count > 0, u >= slotsStart, u <= slotsEnd else { return nil }

@@ -35,6 +35,14 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     @ObservationIgnored private(set) var gazeSample: GazeSample?
     @ObservationIgnored private(set) var trackingNormal = false
     @ObservationIgnored private var lastCaptured: CVPixelBuffer?
+    /// True once ARKit has reached normal tracking at least once (used by the tracking-loss freeze).
+    @ObservationIgnored private(set) var hasHadNormalTracking = false
+    @ObservationIgnored private(set) var reconstructionOn = true
+    @ObservationIgnored private var reconstructionStateTime: TimeInterval = 0
+    @ObservationIgnored private var reconstructionAnchorPosition = SIMD3<Float>.zero
+    @ObservationIgnored private var reconstructionBurstUntil: TimeInterval = 0
+    /// Window anchors (identifier → latest transform) after ARKit refined them.
+    @ObservationIgnored var onWindowAnchorsUpdated: (@MainActor ([UUID: simd_float4x4]) -> Void)?
     @ObservationIgnored private var mappingStatus: ARFrame.WorldMappingStatus = .notAvailable
     @ObservationIgnored private var autosaveTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRestore = false
@@ -89,8 +97,12 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         config.planeDetection = [.horizontal, .vertical]
         config.isLightEstimationEnabled = true
         config.environmentTexturing = .automatic
-        if ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
+        if reconstructionOn, ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             config.sceneReconstruction = .mesh
+        }
+        // LiDAR scene depth: real walls / objects hide virtual windows behind them.
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
+            config.frameSemantics.insert(.sceneDepth)
         }
         if enableFaceGaze, ARWorldTrackingConfiguration.supportsUserFaceTracking {
             config.userFaceTrackingEnabled = true
@@ -215,6 +227,8 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         }
         if text != trackingText { trackingText = text }
         trackingNormal = normal
+        if normal { hasHadNormalTracking = true }
+        updateReconstructionPolicy(now: frame.timestamp)
         if normal, !isRelocalized {
             isRelocalized = true
             statusMessage = "Room relocalized — windows restored."
@@ -230,7 +244,53 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         onFrame?(frame)
     }
 
+    // MARK: LiDAR power policy
+
+    /// Keeps the LiDAR mesh updating only while the room is still being scanned, then freezes it; wakes
+    /// it for ~8 s whenever the user walks more than 0.5 m from where it was frozen. Also off when hot.
+    private func updateReconstructionPolicy(now: TimeInterval) {
+        guard ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) else { return }
+        let position = cameraTransform.translation
+        let hot = ThermalGovernor.shared.level >= .serious
+        if reconstructionOn {
+            let burstOver = reconstructionBurstUntil == 0 || now > reconstructionBurstUntil
+            let settled = mappingStatus == .mapped && trackingNormal && now - reconstructionStateTime > 20
+            if (settled && burstOver) || (hot && trackingNormal) {
+                setSceneReconstruction(false, now: now, position: position)
+            }
+        } else if !hot, simd_distance(position, reconstructionAnchorPosition) > 0.5 {
+            reconstructionBurstUntil = now + 8
+            setSceneReconstruction(true, now: now, position: position)
+        }
+    }
+
+    private func setSceneReconstruction(_ on: Bool, now: TimeInterval, position: SIMD3<Float>) {
+        guard on != reconstructionOn else { return }
+        reconstructionOn = on
+        reconstructionStateTime = now
+        reconstructionAnchorPosition = position
+        // Re-running with the same session keeps tracking and anchors (no reset options).
+        session.run(makeConfiguration(initialMap: nil), options: [])
+    }
+
+    // MARK: Window anchors
+
+    func addAnchor(transform: simd_float4x4) -> UUID {
+        let anchor = ARAnchor(name: "spatialos.window", transform: transform)
+        session.add(anchor: anchor)
+        return anchor.identifier
+    }
+
+    func removeAnchor(_ id: UUID) {
+        if let anchor = session.currentFrame?.anchors.first(where: { $0.identifier == id }) {
+            session.remove(anchor: anchor)
+        }
+    }
+
     private func handle(anchors: [ARAnchor]) {
+        var updates: [UUID: simd_float4x4] = [:]
+        for anchor in anchors where anchor.name == "spatialos.window" { updates[anchor.identifier] = anchor.transform }
+        if !updates.isEmpty { onWindowAnchorsUpdated?(updates) }
         for case let face as ARFaceAnchor in anchors where face.isTracked {
             let faceT = face.transform
             let left = face.leftEyeTransform.columns.3.xyz

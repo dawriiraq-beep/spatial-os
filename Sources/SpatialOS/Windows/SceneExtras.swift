@@ -105,6 +105,9 @@ final class EnvironmentVisual {
     let ground = ModelEntity()
     private var sphereMaterial: CustomMaterial?
     private var groundMaterial: CustomMaterial?
+    /// Floating 3D light particles (dust motes, fireflies, stars, petals) around the viewer.
+    let particles = Entity()
+    private var particleWorld: Int?
     private var lastSphere = SIMD4<Float>(repeating: -999)
     private var lastGround = SIMD4<Float>(repeating: -999)
 
@@ -121,11 +124,56 @@ final class EnvironmentVisual {
         ground.components.set(ModelSortGroupComponent(group: sortGroup, order: -90))
         sphere.isEnabled = false
         ground.isEnabled = false
+        particles.isEnabled = false
+    }
+
+    private func configureParticles(for id: Int) {
+        var e = ParticleEmitterComponent()
+        e.emitterShape = .box
+        e.emitterShapeSize = SIMD3<Float>(9, 4, 9)
+        e.speed = 0.04
+        e.mainEmitter.lifeSpan = 7
+        e.mainEmitter.blendMode = .additive
+        e.mainEmitter.opacityCurve = .quickFadeInOut
+        e.mainEmitter.spreadingAngle = .pi
+        switch id {
+        case 0:   // IMAX: dust motes in the projector beam
+            e.mainEmitter.birthRate = 22
+            e.mainEmitter.size = 0.012
+            e.mainEmitter.color = .evolving(start: .single(.white), end: .single(.gray))
+            e.mainEmitter.acceleration = SIMD3<Float>(0, 0.01, 0)
+        case 1:   // night summit: fireflies
+            e.mainEmitter.birthRate = 16
+            e.mainEmitter.size = 0.03
+            e.mainEmitter.color = .evolving(start: .single(UIColor(red: 0.7, green: 1, blue: 0.4, alpha: 1)),
+                                            end: .single(UIColor(red: 0.2, green: 0.8, blue: 0.3, alpha: 0)))
+            e.mainEmitter.acceleration = SIMD3<Float>(0, 0.02, 0)
+        case 2:   // nebula: glittering stardust
+            e.mainEmitter.birthRate = 60
+            e.mainEmitter.size = 0.014
+            e.mainEmitter.color = .evolving(start: .single(UIColor(red: 0.8, green: 0.6, blue: 1, alpha: 1)),
+                                            end: .single(UIColor(red: 0.3, green: 0.7, blue: 1, alpha: 0)))
+            e.mainEmitter.acceleration = .zero
+        default:  // zen garden: drifting petals
+            e.mainEmitter.birthRate = 18
+            e.mainEmitter.size = 0.035
+            e.mainEmitter.color = .evolving(start: .single(UIColor(red: 1, green: 0.8, blue: 0.85, alpha: 1)),
+                                            end: .single(UIColor(red: 1, green: 0.6, blue: 0.7, alpha: 0)))
+            e.mainEmitter.acceleration = SIMD3<Float>(0.01, -0.12, 0)
+        }
+        particles.components.set(e)
+        particleWorld = id
     }
 
     func sync(_ state: EnvironmentState) {
         let active = state.id != nil && state.immersion > 0.003 && sphereMaterial != nil
         sphere.isEnabled = active
+        let showParticles = active && state.immersion > 0.1 && ThermalGovernor.shared.particlesEnabled
+        particles.isEnabled = showParticles
+        if showParticles, let id = state.id {
+            if particleWorld != id { configureParticles(for: id) }
+            particles.position = SIMD3<Float>(state.viewer.x, state.viewer.y + 0.3, state.viewer.z)
+        }
         let showGround = active && state.id == 3 && groundMaterial != nil
         ground.isEnabled = showGround
         guard active, let id = state.id else { return }

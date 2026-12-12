@@ -24,6 +24,8 @@ final class SpatialWindowManager {
     private(set) var gazeWindowID: UUID?
     private(set) var revision = 0
     var autoArrange = true
+    /// ARKit tracking is limited / relocalizing: windows are held in place and cannot be dragged.
+    var isFrozen = false
 
     // MARK: Collaborators
     let haptics: HapticsEngine
@@ -32,6 +34,9 @@ final class SpatialWindowManager {
     @ObservationIgnored var onRequestKeyboard: (@MainActor (SpatialWindow) -> Void)?
     @ObservationIgnored var onRequestTrackpad: (@MainActor (SpatialWindow) -> Void)?
     @ObservationIgnored var onWindowsChanged: (@MainActor () -> Void)?
+    /// A window finished moving (drag end, arrange, recenter): re-anchor it in the real room.
+    @ObservationIgnored var onWindowRemoved: (@MainActor (SpatialWindow) -> Void)?
+    @ObservationIgnored var onWindowSettled: (@MainActor (SpatialWindow) -> Void)?
 
     // MARK: Pointer / gaze state
     @ObservationIgnored private(set) var pointerHit: WindowHit?
@@ -50,6 +55,8 @@ final class SpatialWindowManager {
         var grabOffset: SIMD3<Float>
         var lastU: Float
         var lastV: Float
+        /// Distance from the viewer kept constant while dragging (spherical path).
+        var radius: Float = 0
     }
 
     init(haptics: HapticsEngine, audio: SpatialAudioEngine) {
@@ -63,6 +70,9 @@ final class SpatialWindowManager {
         guard let id else { return nil }
         return windows.first { $0.id == id }
     }
+
+    /// Window currently being dragged / resized by a pointer.
+    var activeWindowID: UUID? { active?.windowID }
 
     var focusedWindow: SpatialWindow? { window(focusedID) ?? window(gazeWindowID) ?? windows.last }
 
@@ -99,6 +109,7 @@ final class SpatialWindowManager {
         haptics.play(.windowOpen)
         audio.play(.open, at: window.position, windowID: window.id)
         if autoArrange && position == nil { arrangeInArc(viewer: viewer) }
+        onWindowSettled?(window)
         onWindowsChanged?()
         return window
     }
@@ -106,6 +117,7 @@ final class SpatialWindowManager {
     func close(_ id: UUID) {
         guard let index = windows.firstIndex(where: { $0.id == id }) else { return }
         let window = windows.remove(at: index)
+        onWindowRemoved?(window)
         audio.play(.close, at: window.position, windowID: window.id)
         window.content.stop()
         audio.unregister(windowID: window.id)
@@ -185,6 +197,7 @@ final class SpatialWindowManager {
         }
         haptics.play(.snap)
         if let f = focusedWindow { audio.play(.snap, at: f.targetPosition, windowID: f.id) }
+        for w in items { onWindowSettled?(w) }
     }
 
     // MARK: Per-window commands
@@ -229,6 +242,16 @@ final class SpatialWindowManager {
         w.targetPosition = viewer.position + toWindow / current * distance.clamped(to: 0.5...6)
     }
 
+    /// Brings a window back in front of the viewer (smoothly, facing them).
+    func recenter(_ id: UUID, viewer: ViewerPose) {
+        guard let w = window(id), !w.isCinema, !w.isPinned else { return }
+        let target = viewer.position + viewer.horizontalForward * 1.5 + SIMD3<Float>(0, -0.05, 0)
+        w.targetPosition = target
+        w.targetOrientation = yawFacing(viewer.position - target)
+        haptics.play(.snap)
+        onWindowSettled?(w)
+    }
+
     /// Locks / unlocks a window in 3D space. Returns the new state.
     @discardableResult
     func togglePin(_ id: UUID) -> Bool {
@@ -244,6 +267,7 @@ final class SpatialWindowManager {
         haptics.play(.tap)
         switch control {
         case .close: close(id)
+        case .recenter: recenter(id, viewer: viewer)
         case .cinema: toggleCinema(id, viewer: viewer)
         case .smaller: scale(id, by: 0.88)
         case .larger: scale(id, by: 1.14)
@@ -274,13 +298,17 @@ final class SpatialWindowManager {
         pinchAmount = 1
         haptics.play(.pinchDown)
         switch hit.region {
-        case .bezel where !w.isCinema && !w.isPinned && Self.isCorner(hit, window: w):
+        case .bezel where !w.isCinema && !w.isPinned && !isFrozen && Self.isCorner(hit, window: w):
             let startDistance = max(simd_length(hit.point - w.position), 0.05)
             active = ActivePointer(windowID: w.id, mode: .resizeWindow(startScale: w.targetScale, startDistance: startDistance),
                                    distance: hit.distance, grabOffset: .zero, lastU: hit.u, lastV: hit.v)
-        case .bezel where !w.isCinema && !w.isPinned:
+        case .bezel where !w.isCinema && !w.isPinned && !isFrozen,
+             .grab where !w.isCinema && !w.isPinned && !isFrozen:
             active = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
-                                   grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v)
+                                   grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v,
+                                   radius: simd_length(w.targetPosition - viewer.position))
+        case .grab:
+            active = nil
         case .bezel, .content:
             active = ActivePointer(windowID: w.id, mode: .content, distance: hit.distance,
                                    grabOffset: .zero, lastU: hit.u, lastV: hit.v)
@@ -295,10 +323,15 @@ final class SpatialWindowManager {
         guard let a = active, let w = window(a.windowID) else { return }
         switch a.mode {
         case .dragWindow:
+            // Move along a sphere around the viewer; the critically damped spring in `tick` smooths it.
             let p = ray.point(at: a.distance) + a.grabOffset
-            w.targetPosition = p
-            w.position = lerp(w.position, p, 0.55)
-            w.targetOrientation = yawFacing(viewer.position - p)
+            let direction = p - viewer.position
+            if simd_length(direction) > 0.05 {
+                let radius = a.radius > 0.2 ? a.radius : simd_length(direction)
+                let target = viewer.position + simd_normalize(direction) * radius
+                w.targetPosition = target
+                w.targetOrientation = yawFacing(viewer.position - target)
+            }
         case .content:
             if let h = w.hit(ray), case .content = h.region {
                 active?.lastU = h.u
@@ -326,11 +359,11 @@ final class SpatialWindowManager {
         }
     }
 
-    /// Bezel hit near a window corner (within 14 % of the height on both axes).
+    /// Bezel hit near a window corner (within 20 % of the height on both axes).
     private static func isCorner(_ hit: WindowHit, window: SpatialWindow) -> Bool {
         let edgeU = min(hit.u, 1 - hit.u) * window.geometry.aspect
         let edgeV = min(hit.v, 1 - hit.v)
-        return edgeU < 0.14 && edgeV < 0.14
+        return edgeU < 0.2 && edgeV < 0.2
     }
 
     func pointerEnded(ray: Ray?, viewer: ViewerPose, cancelled: Bool = false) {
@@ -345,8 +378,10 @@ final class SpatialWindowManager {
         switch a.mode {
         case .dragWindow:
             snapToGrid(w, viewer: viewer)
+            onWindowSettled?(w)
         case .resizeWindow:
             haptics.play(.snap)
+            onWindowSettled?(w)
         case .content:
             w.content.pointerEnded(u: a.lastU, v: a.lastV, cancelled: cancelled)
         case .bar(let control):
@@ -425,13 +460,12 @@ final class SpatialWindowManager {
         }
 
         for w in windows {
-            // Pose smoothing.
+            // Pose smoothing: exponential spring damping (no overshoot, no jitter).
             let dragging = active?.windowID == w.id
-            if !dragging || !isDragWindow {
-                w.position = lerp(w.position, w.targetPosition, poseK)
-            }
+            let smoothTime: Float = dragging ? 0.05 : 0.14
+            w.position = smoothDamp(w.position, w.targetPosition, velocity: &w.velocity, smoothTime: smoothTime, dt: dt)
             w.orientation = simd_slerp(w.orientation, w.targetOrientation, poseK)
-            w.scale = lerp(w.scale, w.targetScale, poseK)
+            w.scale = smoothDamp(w.scale, w.targetScale, velocity: &w.scaleVelocity, smoothTime: 0.10, dt: dt)
 
             // Glow + audio attention.
             let hovered = w.id == gazeWindowID || dragging

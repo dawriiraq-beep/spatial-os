@@ -55,6 +55,17 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] `DeviceAppLauncher`: 40 `LSApplicationQueriesSchemes`, `canOpenURL` scan, circular glass app grid panel, "Open in glasses (3D window)" and "Open native app"
 - [x] `project.yml`: `LSApplicationQueriesSchemes` (40), verified YAML
 
+## Phase 9 — visionOS-grade UI, embedded apps, LiDAR locking, thermal engine
+- [x] Glass windows: no grey frame (content to the rounded edge), 0.5 pt specular rim, one capsule (back, reload, keyboard, recenter, −, +, close) + wide white grab pill with enlarged hit boxes (bar, pill, corners)
+- [x] HUD: status dot replaces the text bar, floating colour glass dock with spring magnification, depth dial; removed duplicated window bar
+- [x] All apps open inside SpatialOS (embedded `WKWebView` windows, shared `WKWebsiteDataStore.default()`, per-service desktop/mobile User-Agent, inline video); ChatGPT + WhatsApp Web added; no `UIApplication.open` / URL schemes
+- [x] Every window has an `ARAnchor` (re-anchored when it settles, refined by ARKit); tracking-loss freeze (.limited / .relocalizing); "recenter" button
+- [x] One-finger drag on a spherical path with critically-damped spring (`smoothDamp`), pinch-to-scale, depth dial, touch passthrough to web pages
+- [x] VR: look-down 30° shows / hides a 3D Dock + Control Center in both eyes, 1.5 s dwell ring + haptic, volume buttons = instant click, IPD panel hide / reopen (saved)
+- [x] Worlds: cross-fade transitions, 3D light particles (motes / fireflies / stardust / petals), ambient light tints window glass
+- [x] Pro AR: `.personSegmentationWithDepth` + `.sceneDepth`, LiDAR occlusion, light estimation + environment texturing
+- [x] Thermal & battery: `ThermalGovernor` (fps, web snapshot rate / resolution, particles), ARKit + camera + LiDAR paused when fully immersed (gyroscope head tracking), LiDAR mesh frozen after the first scan and woken by >0.5 m movement
+
 ## Verification status
 
 | Check | Result |

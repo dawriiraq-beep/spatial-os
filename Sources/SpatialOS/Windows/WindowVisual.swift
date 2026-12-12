@@ -9,6 +9,8 @@ final class WindowVisual {
     let root = Entity()
     private let panel = ModelEntity()
     private let bar = ModelEntity()
+    private let grab = ModelEntity()
+    private var grabMaterial: CustomMaterial
     private var panelMaterial: CustomMaterial
     private var barMaterial: CustomMaterial
     private var appliedGeometryRevision = -1
@@ -23,6 +25,14 @@ final class WindowVisual {
         let barAspect = ControlBarLayout.width / ControlBarLayout.height
         barMaterial = try GlassMaterial.make(texture: placeholder, aspect: barAspect, barMode: true)
 
+        let grabAspect = ControlBarLayout.grabWidth / ControlBarLayout.grabHeight
+        grabMaterial = try GlassMaterial.make(texture: try GlassMaterial.whiteTexture(), aspect: grabAspect, barMode: true)
+        grabMaterial.custom.value = GlassMaterial.parameters(focus: 0.6, ambient: 1, warmth: 0, aspect: grabAspect, barMode: true)
+        grab.model = ModelComponent(mesh: try WindowGeometry.flat(width: ControlBarLayout.grabWidth,
+                                                                   height: ControlBarLayout.grabHeight).makeMesh(),
+                                    materials: [grabMaterial])
+        grab.components.set(ModelSortGroupComponent(group: sortGroup, order: 1))
+        grab.name = "grab"
         root.name = "window-\(window.id.uuidString)"
         panel.name = "panel"
         bar.name = "bar"
@@ -40,6 +50,8 @@ final class WindowVisual {
         bar.components.set(ModelSortGroupComponent(group: sortGroup, order: 1))
         root.addChild(panel)
         root.addChild(bar)
+        root.addChild(grab)
+        grab.position = window.grabLocalCenter
         appliedGeometryRevision = window.geometryRevision
         bar.position = window.barLocalCenter
         refreshBarTexture(for: window)
@@ -64,6 +76,7 @@ final class WindowVisual {
                 panel.model?.mesh = mesh
             }
             bar.position = window.barLocalCenter
+            grab.position = window.grabLocalCenter
             appliedPanelParams = SIMD4<Float>(repeating: -999)
         }
         if window.barRevision != appliedBarRevision {

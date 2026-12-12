@@ -88,6 +88,7 @@ final class SpatialSceneBinding {
         root.name = isPrimary ? "spatial-root-primary" : "spatial-root-external"
         root.addChild(environment.sphere)
         root.addChild(environment.ground)
+        root.addChild(environment.particles)
         root.addChild(reticle.entity)
     }
 

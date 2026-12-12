@@ -254,3 +254,50 @@ enum PanelRenderer {
         return try? TextureResource(image: image, withName: nil, options: .init(semantic: .raw))
     }
 }
+
+// MARK: Look-down Dock (VR) — colourful circular app icons in the 3D scene
+
+enum DockLayout {
+    static let canvas = CGSize(width: 960, height: 170)
+    static let items: [(id: String, symbol: String, label: String, color: Color)] = [
+        ("open:youtube", "play.rectangle.fill", "YouTube", Color(red: 0.9, green: 0.1, blue: 0.1)),
+        ("open:instagram", "camera.circle.fill", "Instagram", Color(red: 0.85, green: 0.25, blue: 0.5)),
+        ("open:tiktok", "music.note", "TikTok", Color(red: 0.1, green: 0.1, blue: 0.14)),
+        ("open:x", "at", "X", Color(red: 0.15, green: 0.15, blue: 0.18)),
+        ("open:browser", "safari.fill", "Browser", Color(red: 0.2, green: 0.5, blue: 0.95)),
+        ("open:chatgpt", "sparkles", "ChatGPT", Color(red: 0.1, green: 0.6, blue: 0.5)),
+        ("open:whatsapp", "message.fill", "WhatsApp", Color(red: 0.15, green: 0.75, blue: 0.35)),
+        ("apps", "circle.grid.3x3.fill", "Apps", Color(red: 0.55, green: 0.35, blue: 0.9)),
+        ("ipd", "eyeglasses", "IPD", Color(red: 0.95, green: 0.6, blue: 0.2))
+    ]
+
+    static func buttons() -> [PanelButton] {
+        let w = canvas.width / CGFloat(items.count)
+        return items.enumerated().map { index, item in
+            PanelButton(id: item.id, rect: CGRect(x: CGFloat(index) * w / canvas.width, y: 0, width: w / canvas.width, height: 1))
+        }
+    }
+}
+
+struct DockArtwork: View {
+    var body: some View {
+        let c = DockLayout.canvas
+        let w = c.width / CGFloat(DockLayout.items.count)
+        ZStack {
+            ForEach(Array(DockLayout.items.enumerated()), id: \.offset) { index, item in
+                VStack(spacing: 8) {
+                    Image(systemName: item.symbol)
+                        .font(.system(size: 40, weight: .semibold))
+                        .frame(width: 92, height: 92)
+                        .background(Circle().fill(LinearGradient(colors: [item.color.opacity(0.95), item.color.opacity(0.65)],
+                                                                 startPoint: .topLeading, endPoint: .bottomTrailing)))
+                        .overlay(Circle().stroke(Color.white.opacity(0.45), lineWidth: 1.5))
+                    Text(item.label).font(.system(size: 20, weight: .medium, design: .rounded))
+                }
+                .position(x: (CGFloat(index) + 0.5) * w, y: c.height / 2)
+            }
+        }
+        .foregroundStyle(.white)
+        .frame(width: c.width, height: c.height)
+    }
+}

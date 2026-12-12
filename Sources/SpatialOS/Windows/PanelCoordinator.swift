@@ -30,8 +30,9 @@ final class PanelCoordinator {
     let keyboard = SpatialPanel(id: "keyboard", size: GlassKeyboardLayout.panelSize,
                                 curvedRadius: GlassKeyboardLayout.curvatureRadius)
     let launcher = SpatialPanel(id: "launcher", size: LauncherLayout.panelSize)
+    let dock = SpatialPanel(id: "dock", size: SIMD2<Float>(0.96, 0.17))
 
-    var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, launcher] }
+    var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, launcher, dock] }
 
     /// Set by the app: panels the user asked for explicitly (not look-down / timers).
     var wantsKeyboard = false
@@ -60,11 +61,15 @@ final class PanelCoordinator {
         let forward = simd_normalize(viewer.forward)
 
         // Control center: appears when the user looks down (pitch below ~30°), with hysteresis.
-        let looksDown = state.controlCenterEnabled && (forward.y < (controlCenter.opacity > 0.05 ? -0.30 : -0.50))
+        let looksDown = state.controlCenterEnabled && (forward.y < (controlCenter.opacity > 0.05 ? -0.42 : -0.50))
         place(controlCenter, visible: looksDown || controlCenterPinned, fade: fade, viewer: viewer) {
             (controlCenterPinned && !looksDown)
                 ? viewer.position + viewer.horizontalForward * 0.85 + SIMD3<Float>(0, -0.08, 0)
                 : viewer.position + forward * 0.9
+        }
+        // Dock sits just below the control center; both appear when the head tilts down ~30° and hide again.
+        place(dock, visible: looksDown, fade: fade, viewer: viewer) {
+            viewer.position + forward * 0.9 + SIMD3<Float>(0, -0.40, 0)
         }
         place(keyboard, visible: wantsKeyboard && state.keyboard != nil, fade: fade, viewer: viewer) {
             viewer.position + viewer.horizontalForward * 1.0 + SIMD3<Float>(0, -0.40, 0)
@@ -92,6 +97,11 @@ final class PanelCoordinator {
                 PanelRenderer.texture(CalibrationArtwork(state: state.calibration)).map {
                     ($0, CalibrationLayout.buttons())
                 }
+            }
+        }
+        if dock.opacity > 0.02 || looksDown {
+            refresh(dock, key: "dock", now: now) {
+                PanelRenderer.texture(DockArtwork()).map { ($0, DockLayout.buttons()) }
             }
         }
         placeArtworkExtras(now: now, state: state)
