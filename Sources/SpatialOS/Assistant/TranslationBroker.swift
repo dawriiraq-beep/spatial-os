@@ -1,7 +1,7 @@
 import Foundation
 import Observation
 import SwiftUI
-import Translation
+@preconcurrency import Translation
 
 /// Bridges Apple's on-device Translation framework (which only vends sessions through a SwiftUI
 /// modifier) to async/await. `TranslationHost` must be present in the view hierarchy.
@@ -30,6 +30,14 @@ final class TranslationBroker {
         }
     }
 
+    /// Runs the pending job on the main actor. `session` never leaves the main actor.
+    func run(session: TranslationSession) async {
+        let text = pendingText
+        guard !text.isEmpty else { return }
+        let result = try? await session.translate(text).targetText
+        finish(result)
+    }
+
     func finish(_ result: String?) {
         timeout?.cancel()
         timeout = nil
@@ -48,10 +56,7 @@ struct TranslationHost: View {
             .frame(width: 1, height: 1)
             .allowsHitTesting(false)
             .translationTask(broker.configuration) { @MainActor session in
-                let text = broker.pendingText
-                guard !text.isEmpty else { return }
-                let result = try? await session.translate(text).targetText
-                broker.finish(result)
+                await broker.run(session: session)
             }
     }
 }
