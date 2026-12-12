@@ -105,3 +105,154 @@ jobs:
           path: build/xcodebuild.log
           if-no-files-found: ignore
           retention-days: 7
+
+  # Visual self-check: the same sources built for the iOS Simulator, launched on an iPhone 16 Pro Max into four
+  # states (`-SOSCapture <scene>`, see Sources/SpatialOS/App/ScreenshotDirector.swift) and photographed with
+  # `simctl io screenshot`. Runs in parallel with the archive job, so it never delays or blocks SpatialOS.ipa.
+  # The Simulator has no camera, ARKit world tracking or gyroscope: the app shows a 360° world instead of the
+  # live room there (AppModel.worldTrackingAvailable), so a black home screen is a real bug, not the sandbox.
+  screenshots:
+    name: Simulator screenshots (iPhone 16 Pro Max)
+    runs-on: macos-latest
+    timeout-minutes: 50
+    env:
+      BUNDLE_ID: com.spatialos.app
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Select latest stable Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Build for the iOS Simulator
+        run: |
+          set -o pipefail
+          mkdir -p build screens
+          BUILD_NUMBER=$(git rev-list --count HEAD)
+          GIT_SHA=$(git rev-parse --short=7 HEAD)
+          if ! xcodebuild build \
+            -project SpatialOS.xcodeproj \
+            -scheme SpatialOS \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build/SimDerivedData \
+            ONLY_ACTIVE_ARCH=YES ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CURRENT_PROJECT_VERSION="${BUILD_NUMBER}" \
+            SOS_GIT_SHA="${GIT_SHA}" \
+            > build/sim-xcodebuild.log 2>&1; then
+            echo "::error::Simulator build failed"
+            grep -E "error:" build/sim-xcodebuild.log | sort -u | head -40 | while IFS= read -r line; do
+              echo "::error::${line//%/%25}"
+            done
+            tail -n 50 build/sim-xcodebuild.log
+            cp build/sim-xcodebuild.log screens/ || true
+            exit 1
+          fi
+          APP="build/SimDerivedData/Build/Products/Debug-iphonesimulator/SpatialOS.app"
+          test -d "$APP"
+          # Ad-hoc signature (no team needed) so the arm64 simulator accepts the bundle.
+          codesign --force --sign - --timestamp=none "$APP"
+          echo "APP=$APP" >> "$GITHUB_ENV"
+
+      - name: Pick and boot an iPhone 16 Pro Max simulator
+        run: |
+          set -eo pipefail
+          python3 - <<'PY' > sim.env
+          import json, subprocess
+          def simctl(*args):
+              return json.loads(subprocess.check_output(["xcrun", "simctl", "list", *args, "-j"]))
+          def version(r):
+              return [int(x) for x in r["version"].split(".") if x.isdigit()]
+          runtimes = [r for r in simctl("runtimes")["runtimes"]
+                      if r.get("isAvailable") and ".SimRuntime.iOS-" in r["identifier"]]
+          runtimes.sort(key=version, reverse=True)
+          types = simctl("devicetypes")["devicetypes"]
+          wanted = [t for t in types if t["name"] == "iPhone 16 Pro Max"] or \
+                   sorted([t for t in types if "Pro Max" in t["name"]], key=lambda t: t["name"], reverse=True)
+          if not runtimes or not wanted:
+              raise SystemExit("no iOS runtime / Pro Max device type available")
+          devtype = wanted[0]
+          devices = simctl("devices", "available")["devices"]
+          for rt in runtimes:
+              for d in devices.get(rt["identifier"], []):
+                  if d["name"] == devtype["name"]:
+                      print(f"UDID={d['udid']}\nSIM_NAME={d['name']}\nSIM_RUNTIME={rt['name']}")
+                      raise SystemExit(0)
+          for rt in runtimes:
+              supported = {t["identifier"] for t in rt.get("supportedDeviceTypes", [])}
+              if supported and devtype["identifier"] not in supported:
+                  continue
+              udid = subprocess.check_output(["xcrun", "simctl", "create", devtype["name"],
+                                              devtype["identifier"], rt["identifier"]]).decode().strip()
+              print(f"UDID={udid}\nSIM_NAME={devtype['name']}\nSIM_RUNTIME={rt['name']}")
+              raise SystemExit(0)
+          raise SystemExit("could not create a Pro Max simulator")
+          PY
+          cat sim.env
+          cat sim.env >> "$GITHUB_ENV"
+          source sim.env
+          # Software keyboard on (no hardware keyboard), so an iOS keyboard popping up would be visible.
+          defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false || true
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b
+          echo "Booted $SIM_NAME ($SIM_RUNTIME) $UDID"
+
+      - name: Install SpatialOS
+        run: |
+          set -eo pipefail
+          xcrun simctl install "$UDID" "$APP"
+          # No permission dialog may cover a screenshot.
+          xcrun simctl privacy "$UDID" grant all "$BUNDLE_ID" || true
+
+      - name: Capture the four screens
+        run: |
+          set -o pipefail
+          mkdir -p screens
+          shoot() {
+            local scene="$1" file="$2" wait="$3"
+            xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+            sleep 2
+            if ! xcrun simctl launch --stdout="screens/log_${scene}.out.txt" --stderr="screens/log_${scene}.err.txt" \
+                 "$UDID" "$BUNDLE_ID" -SOSCapture "$scene"; then
+              echo "::warning::launch failed for scene $scene"
+            fi
+            sleep "$wait"
+            xcrun simctl io "$UDID" screenshot --type=png "screens/$file"
+            if xcrun simctl spawn "$UDID" launchctl list 2>/dev/null | grep "$BUNDLE_ID" >/dev/null; then
+              echo "$file: SpatialOS running"
+            else
+              echo "::warning::SpatialOS was not running when $file was taken (crash?)"
+            fi
+            echo "---- $scene log ----"
+            cat "screens/log_${scene}.err.txt" "screens/log_${scene}.out.txt" 2>/dev/null | grep -E "SOSCapture|error|Error|fatal" | head -40 || true
+          }
+          shoot home     screen_1_home.png     15
+          shoot launcher screen_2_launcher.png 14
+          shoot keyboard screen_3_keyboard.png 32
+          shoot vr       screen_4_vr.png       16
+          xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
+          cp ~/Library/Logs/DiagnosticReports/SpatialOS* screens/ 2>/dev/null || true
+          ls -la screens
+
+      - name: Upload simulator-screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: simulator-screenshots
+          path: screens/
+          if-no-files-found: warn
+          retention-days: 14

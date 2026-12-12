@@ -50,6 +50,10 @@ targets:
         SUPPORTS_MACCATALYST: NO
         SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         LD_RUNPATH_SEARCH_PATHS: "$(inherited) @executable_path/Frameworks"
+        # Mirrors of the privacy strings written to Config/Info.plist by `info.properties` below (that file is
+        # the one the app ships with; these keep the strings present should the plist ever be generated).
+        INFOPLIST_KEY_NSMicrophoneUsageDescription: "SpatialOS listens to your voice for voice search (تحدث الآن) and the Vision Co-Pilot assistant."
+        INFOPLIST_KEY_NSSpeechRecognitionUsageDescription: "SpatialOS converts your spoken search or question (Arabic or English) into text."
     dependencies:
       - sdk: ARKit.framework
       - sdk: RealityKit.framework
@@ -108,8 +112,8 @@ targets:
         NSCameraUsageDescription: "SpatialOS uses the camera for augmented-reality tracking, VR passthrough, hand gestures, the Vision Co-Pilot and scanning the PC pairing QR code."
         NSLocalNetworkUsageDescription: "SpatialOS connects to your computer on the local network to mirror its screen."
         NSMotionUsageDescription: "SpatialOS uses motion sensors to keep windows anchored in your room."
-        NSMicrophoneUsageDescription: "SpatialOS listens to your voice commands for the Vision Co-Pilot assistant."
-        NSSpeechRecognitionUsageDescription: "SpatialOS converts your spoken questions (Arabic or English) into text for the Vision Co-Pilot assistant."
+        NSMicrophoneUsageDescription: "SpatialOS listens to your voice for voice search (تحدث الآن) and the Vision Co-Pilot assistant."
+        NSSpeechRecognitionUsageDescription: "SpatialOS converts your spoken search or question (Arabic or English) into text."
         NSFaceIDUsageDescription: "Face tracking is used for eye-gaze window focus. No biometric data is stored."
         NSPhotoLibraryAddUsageDescription: "Save captures taken inside SpatialOS."
         NSPhotoLibraryUsageDescription: "SpatialOS shows your photos and videos on a giant screen in your room or inside the VR headset (المعرض)."

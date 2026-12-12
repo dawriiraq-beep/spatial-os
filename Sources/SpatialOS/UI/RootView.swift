@@ -10,13 +10,16 @@ struct RootView: View {
         // Live web pages are hosted by `WebHostContainer` directly inside the key UIWindow (behind this
         // view hierarchy) and sampled into RealityKit textures by `WebFramePump`.
         ZStack {
+            // Edge to edge: no letterbox bars above / below the camera or the stereo view.
             SpatialRenderView(model: model)
-                .ignoresSafeArea()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea(.all)
                 .opacity(model.glassesActive || model.vrActive ? 0.01 : 1)
 
             if let controller = model.vr.controller, model.vrActive {
                 VRStereoHost(controller: controller)
-                    .ignoresSafeArea()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea(.all)
             }
 
             if !model.glassesActive && !model.vrActive {
@@ -32,9 +35,8 @@ struct RootView: View {
                 CameraAccessCard()
             }
 
-            if !model.vrActive {
-                BuildBadge()
-            }
+            // Build number + live sensor state (Build | Cam | Hand | VR), top-left, in every mode.
+            DiagnosticsStrip()
 
             TranslationHost(broker: model.assistant.translator)
                 .frame(width: 1, height: 1)
@@ -66,6 +68,8 @@ struct RootView: View {
                 .allowsHitTesting(false)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.all)
         // Nothing opaque behind / over the live camera: the AR view is the base layer. Black only where the
         // phone screen is not the room view (VR headset, USB-C glasses).
         .background(model.vrActive || model.glassesActive ? Color.black : Color.clear)

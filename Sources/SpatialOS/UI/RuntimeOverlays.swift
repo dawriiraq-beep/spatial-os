@@ -33,11 +33,16 @@ struct HandCursorOverlay: View {
     }
 }
 
-/// Tiny "Build: #N · sha" label in the top-left corner so the installed IPA can be matched to its commit.
+/// Live diagnostics strip in the top-left corner, in every mode (handheld, VR headset, glasses):
+///     Build: #N · sha
+///     Cam: live | Hand: seen | VR: off
 /// `CFBundleVersion` is the commit count and `SOSGitCommit` the short hash, both injected by the CI build
-/// (`.github/workflows/build-ipa.yml`); local builds show the project defaults.
-struct BuildBadge: View {
-    static let text: String = {
+/// (`.github/workflows/build-ipa.yml`), so the installed IPA can be matched to its commit; the second line is
+/// the camera (live / hand 15fps / off / denied / none), hand tracking and VR state, sampled twice a second.
+struct DiagnosticsStrip: View {
+    @Environment(AppModel.self) private var model
+
+    static let buildText: String = {
         let info = Bundle.main.infoDictionary ?? [:]
         let build = (info["CFBundleVersion"] as? String) ?? "?"
         let commit = (info["SOSGitCommit"] as? String) ?? ""
@@ -46,21 +51,31 @@ struct BuildBadge: View {
     }()
 
     var body: some View {
-        VStack {
-            HStack {
-                Text(Self.text)
-                    .font(.system(size: 9, weight: .semibold, design: .monospaced))
-                    .foregroundStyle(.white.opacity(0.9))
-                    .padding(.horizontal, 6).padding(.vertical, 2)
-                    .background(.black.opacity(0.4), in: Capsule())
-                Spacer()
+        TimelineView(.periodic(from: .now, by: 0.5)) { _ in
+            VStack {
+                HStack {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(Self.buildText)
+                        Text(model.diagnosticsText)
+                    }
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .padding(.horizontal, 6).padding(.vertical, 3)
+                    .background(.black.opacity(0.42), in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    Spacer(minLength: 0)
+                }
+                Spacer(minLength: 0)
             }
-            Spacer()
+            // Handheld portrait: just below the Dynamic Island band, above the status dot. Landscape VR: inside
+            // the left eye's top-left corner.
+            .padding(.top, model.vrActive ? 10 : 52)
+            .padding(.leading, model.vrActive ? 64 : 22)
         }
-        // Inside the rounded screen corner, left of the Dynamic Island, above the status dot.
-        .padding(.top, 24).padding(.leading, 30)
-        .ignoresSafeArea()
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea(.all)
         .allowsHitTesting(false)
+        .accessibilityHidden(true)
     }
 }
 

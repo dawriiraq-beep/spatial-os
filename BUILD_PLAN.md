@@ -119,6 +119,16 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] Claude + Gemini web apps
 - [x] PC pairing from the launcher (الكمبيوتر icon, works inside the headset with a glass cue card + ✕ cancel); cinema-screen ornament / grab pill scaled 2.2× for gaze dwell; VR hand camera frame rate set after the session commit, ray aspect from the real buffer size
 
+## Phase 14 — Visual self-verification + five on-device fixes
+- [x] CI visual loop: `build-ipa.yml` job "Simulator screenshots (iPhone 16 Pro Max)" (parallel to the IPA archive) builds for the Simulator, picks / creates an iPhone 16 Pro Max, grants privacy, launches `-SOSCapture home|launcher|keyboard|vr` (`ScreenshotDirector`) and uploads `screen_1_home.png` … `screen_4_vr.png` + app logs as `simulator-screenshots`; CLAUDE.md rule 8 makes reading every screenshot after each push mandatory
+- [x] No-camera mode: without ARKit world tracking (Simulator) the app never asks for the camera or runs ARKit; it opens the Lake world at 100 % on the non-AR camera instead of a black backdrop
+- [x] Voice search crash ("تحدث الآن"): permissions checked first (requested only when undetermined), fresh `AVAudioEngine` per session after the audio session is active, input format validated before `installTap` (its NSException is uncatchable), every throwing step in `do/catch`, one microphone owner between the keyboard and the Co-Pilot; privacy strings also mirrored as `INFOPLIST_KEY_*`
+- [x] No iOS keyboard for web pages (handheld and VR): WebKit's content view gets a runtime subclass with an empty `inputView` / nil accessory bar; a document-start script sets `inputmode="none"` on focus, remembers the field (`__sosField`, typing target for the glass keyboard) and posts `sosFocus` → glass AR / EN keyboard under the window (within 2 s of a tap; page autofocus does not pop it). The field is not blurred — blurring would leave the glass keyboard nothing to type into. The HUD's system-keyboard address alert is gone
+- [x] Single active cursor: a visible hand hides the gaze reticle at once (handheld: the 2D fingertip ring is the cursor; VR: the 3D hand ring in both eyes); the reticle returns 0.8 s after the hand left; gaze dwell pauses meanwhile and VR volume clicks go to the hand's target; the 15 fps VR hand feed and silent haptics unchanged
+- [x] Edge to edge: `.frame(maxWidth/maxHeight: .infinity)` + `.ignoresSafeArea(.all)` on the root, the AR view and the stereo host; the stereo controller ignores layout margins; `.cameraFeed()` at 0 %
+- [x] Roll lock for every panel (IPD / lens calibration, control center, answer card): pure-yaw `yawFacing` toward the viewer (windows were already yaw-only)
+- [x] Diagnostics strip top-left in every mode: `Build: #N · sha` + `Cam | Hand | VR`, refreshed twice a second
+
 ## Verification status
 
 | Check | Result |
@@ -129,6 +139,7 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 | Phase 1–6 Swift files: `swiftc -parse` + `MirrorProtocol.swift` Swift 6 compile (done once, before the no-Swift-on-Linux rule) | pass |
 | Phase 7–8 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
 | Phase 10 Swift / Metal files | manual review (Swift 6 isolation, `@Sendable` boxes for cross-queue frames, imports) + bracket-balance check; compiled by `build-ipa.yml` |
+| Phase 14 Swift files | manual review (Swift 6 isolation of the WebKit runtime-subclass blocks, `@Sendable` speech / notification callbacks, imports); compiled by both `build-ipa.yml` jobs and checked visually from `simulator-screenshots` |
 | Phase 13 Swift / Metal files | manual review (Swift 6 isolation, `@Sendable` Photos / capture / Vision callbacks, imports) + bracket-balance check; compiled by `build-ipa.yml` |
 | Phase 12 Swift files | manual review (Swift 6 isolation, Sendable captures in the Vision / snapshot / permission callbacks, imports); compiled by `build-ipa.yml` |
 | Phase 11 Swift / Metal files | manual review + bracket-balance check; 11A compiled green in `build-ipa.yml` (run 48958911863), 11B compiled by `build-ipa.yml` |

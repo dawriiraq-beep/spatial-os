@@ -6,12 +6,10 @@ import simd
 /// bottom. Window controls live on each window's own glass capsule.
 struct HUDView: View {
     @Environment(AppModel.self) private var model
-    @State private var urlText = ""
 
     var body: some View {
-        @Bindable var model = model
-        // The air-hand cursor is drawn twice: a 3D ring in the scene where the hand ray lands (`ReticleEntity`)
-        // and a 2D screen ring over the fingertips (`HandCursorOverlay`, added by `RootView`).
+        // One cursor at a time: while a hand is visible the 2D fingertip ring (`HandCursorOverlay`, added by
+        // `RootView`) is the cursor and the 3D gaze reticle is hidden (it returns 0.8 s after the hand left).
         ZStack {
             HStack {
                 DepthBarView()
@@ -27,7 +25,7 @@ struct HUDView: View {
                     StatusDot()
                     Spacer()
                 }
-                .padding(.top, 58).padding(.leading, 20)
+                .padding(.top, 84).padding(.leading, 20)      // below the diagnostics strip
                 Spacer()
                 if model.assistant.phase != .idle {
                     AssistantChip()
@@ -36,16 +34,6 @@ struct HUDView: View {
                     .padding(.bottom, 26)
             }
             .padding(.horizontal, 16)
-        }
-        .alert("Open address or search", isPresented: $model.showURLEntry) {
-            TextField("example.com", text: $urlText)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-            Button("Go") {
-                model.focusedWebContent?.navigate(to: urlText)
-                urlText = ""
-            }
-            Button("Cancel", role: .cancel) { urlText = "" }
         }
     }
 }

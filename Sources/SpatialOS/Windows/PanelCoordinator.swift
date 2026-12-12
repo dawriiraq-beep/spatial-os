@@ -247,7 +247,9 @@ final class PanelCoordinator {
             panel.position = anchor()          // latch where it appeared so it stays put in the room
         }
         wasVisible[panel.id] = visible
-        panel.orientation = faceRotation(from: panel.position, toward: viewer.position)
+        // Upright like a visionOS window: heading toward the viewer only (roll = 0 and no pitch), so the IPD /
+        // lens calibration card, control center and answer card never lean with a tilted head.
+        panel.orientation = yawFacing(viewer.position - panel.position)
         panel.opacity += ((visible ? 1 : 0) - panel.opacity) * fade
         if !visible && panel.opacity < 0.01 { panel.opacity = 0 }
     }

@@ -35,6 +35,9 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
 
     private var active = false
     private var isFocused = false
+    /// Last tap delivered into the page; a field that takes focus shortly after it opens the glass keyboard.
+    private var lastPageTap: CFTimeInterval = -.greatestFiniteMagnitude
+    private var focusProxy: WebFocusMessageProxy?
 
     // Capture
     /// Widest snapshot / texture, in pixels.
@@ -86,6 +89,8 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         // Persistent cookies / logins shared by every window.
         config.websiteDataStore = WKWebsiteDataStore.default()
+        // No iOS keyboard for page fields: they get `inputmode="none"` on focus and report it (`sosFocus`).
+        config.userContentController.addUserScript(WebKeyboardSuppressor.focusScript)
 
         let view = WKWebView(frame: CGRect(origin: .zero, size: service.viewport), configuration: config)
         // Touch reaches the page through JavaScript / the scroll view offset, never through UIKit hit-testing.
@@ -109,6 +114,12 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         super.init()
         view.navigationDelegate = self
         view.uiDelegate = self
+        let proxy = WebFocusMessageProxy(owner: self)
+        focusProxy = proxy
+        config.userContentController.add(proxy, name: WebKeyboardSuppressor.messageName)
+        // The content view (WebKit's real first responder) gets an empty input view: the glass keyboard is
+        // the only keyboard, in the handheld view and inside the VR headset alike.
+        WebKeyboardSuppressor.install(on: view)
         WebHostContainer.shared.add(view, size: service.viewport)
         view.load(Self.request(url ?? service.homeURL))
         isLoading = true
@@ -132,6 +143,8 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
+        webView.configuration.userContentController.removeScriptMessageHandler(forName: WebKeyboardSuppressor.messageName)
+        focusProxy = nil
         WebHostContainer.shared.remove(webView)
     }
 
@@ -373,8 +386,38 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         }
     }
 
+    /// Centre of the first visible text field of the page in window coordinates (0…1), the same space as
+    /// `pointerBegan(u:v:)`. Used by the CI screenshot driver to tap a field through the real touch path.
+    func locateEditableField() async -> (u: Float, v: Float)? {
+        let js = """
+        (function(){var q=document.querySelectorAll('textarea,input[type=search],input[type=text],input:not([type]),[contenteditable="true"],[role="textbox"]');
+        var vv=window.visualViewport;var w=vv?vv.width:window.innerWidth,h=vv?vv.height:window.innerHeight;
+        var ox=vv?vv.offsetLeft:0,oy=vv?vv.offsetTop:0;
+        for(var i=0;i<q.length;i++){var r=q[i].getBoundingClientRect();
+        if(r.width>20&&r.height>10&&r.bottom>0&&r.top<h&&r.right>0&&r.left<w){
+        return ((r.left+r.width/2-ox)/w)+','+((r.top+r.height/2-oy)/h);}}return '';})()
+        """
+        let text: String = await withCheckedContinuation { continuation in
+            webView.evaluateJavaScript(js) { result, _ in
+                continuation.resume(returning: (result as? String) ?? "")
+            }
+        }
+        let parts = text.split(separator: ",").compactMap { Float($0) }
+        guard parts.count == 2, (0...1).contains(parts[0]), (0...1).contains(parts[1]) else { return nil }
+        return (parts[0], parts[1])
+    }
+
+    /// A page field took focus (`sosFocus` from `WebKeyboardSuppressor.focusScript`). Within 2 s of a tap in
+    /// this page it opens the glass keyboard (fields that a search button reveals and focuses a moment later);
+    /// a page's own autofocus on load does not pop a keyboard up.
+    func pageFieldFocused(editable: Bool) {
+        guard editable, CACurrentMediaTime() - lastPageTap < 2.0 else { return }
+        onTextFieldTap?(self, true)
+    }
+
     /// Tap: pointer / mouse / click sequence at the touched CSS point; reports whether a text field took focus.
     private func click(u: Float, v: Float) {
+        lastPageTap = CACurrentMediaTime()
         let js = """
         (function(u,v){var vv=window.visualViewport;
         var x=vv?(vv.offsetLeft+u*vv.width):u*window.innerWidth;var y=vv?(vv.offsetTop+v*vv.height):v*window.innerHeight;
@@ -452,7 +495,8 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     func insertText(_ text: String) {
         guard let data = try? JSONEncoder().encode(text), let literal = String(data: data, encoding: .utf8) else { return }
         let js = """
-        (function(t){var el=document.activeElement;if(!el)return;
+        (function(t){var f=window.__sosField;var el=(f&&f.isConnected)?f:document.activeElement;if(!el)return;
+        if(el!==document.activeElement&&el.focus){try{el.focus({preventScroll:true});}catch(e){el.focus();}}
         try{if(document.execCommand&&document.execCommand('insertText',false,t))return;}catch(e){}
         if(el.isContentEditable)return;
         var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
@@ -466,7 +510,8 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     func pressKey(_ key: String) {
         let code = key == "Enter" ? 13 : (key == "Backspace" ? 8 : 0)
         let js = """
-        (function(k,c){var el=document.activeElement||document.body;
+        (function(k,c){var f=window.__sosField;var el=(f&&f.isConnected)?f:(document.activeElement||document.body);
+        if(el!==document.activeElement&&el.focus){try{el.focus({preventScroll:true});}catch(e){el.focus();}}
         if(k==='Backspace'){try{if(document.execCommand&&document.execCommand('delete',false))return;}catch(e){}
           if('value' in el&&!el.isContentEditable){
             var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;

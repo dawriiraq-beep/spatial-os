@@ -56,6 +56,9 @@ final class ExternalDisplayController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = .black
         view.isMultipleTouchEnabled = true
+        // The eyes are laid out on the full bounds (never the safe area): no bars at the top / bottom.
+        view.insetsLayoutMarginsFromSafeArea = false
+        viewRespectsSystemMinimumLayoutMargins = false
         rebuild()
     }
 

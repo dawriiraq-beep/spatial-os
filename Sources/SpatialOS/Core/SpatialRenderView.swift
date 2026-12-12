@@ -16,7 +16,9 @@ struct SpatialRenderView: UIViewRepresentable {
     func makeCoordinator() -> Coordinator { Coordinator(model: model) }
 
     func makeUIView(context: Context) -> ARView {
-        let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
+        // `.nonAR` where ARKit world tracking does not exist (Simulator); `AppModel.attach` sets the mode.
+        let arView = ARView(frame: .zero, cameraMode: AppModel.worldTrackingAvailable ? .ar : .nonAR,
+                            automaticallyConfigureSession: false)
         // The camera feed is the base layer (`environment.background = .cameraFeed()` in `AppModel.attach`);
         // no opaque colour of its own under it.
         arView.backgroundColor = .clear

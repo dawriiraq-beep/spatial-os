@@ -17,3 +17,10 @@ You are building **SpatialOS**, a flagship visionOS-caliber Spatial Computing OS
    - **Recenter** changes only the world-Y yaw term — never pitch or roll.
    - Any change to this math must be checked against concrete cases in a comment (phone upright in portrait → camera +Y = world +Y; landscape-right upright → device +X = world +Y; forward −Z horizontal in both).
 7. **Hand tracking orientation:** `VNImageRequestHandler(cvPixelBuffer: ARFrame.capturedImage, orientation:)` gets `.right` in portrait and `.up` in landscape-right (from the window scene's real interface orientation). Touch, gaze and volume-button input must never depend on, or wait for, camera hand tracking.
+
+## Hard Rule — Visual self-verification after every push
+8. **After every push to `master`, look at the app before calling anything done.**
+   - Wait for the "Build SpatialOS IPA" run of that commit to finish (both jobs: `Archive & package IPA` and `Simulator screenshots (iPhone 16 Pro Max)`); poll the GitHub Actions REST API. Never push again while that run is still in progress (the workflow's `concurrency` cancels it).
+   - Download the run's `simulator-screenshots` artifact into a new, empty temporary folder on this server (scratchpad), unzip it, and open **every** PNG with the `Read` tool: `screen_1_home.png`, `screen_2_launcher.png`, `screen_3_keyboard.png`, `screen_4_vr.png`. Also read the `[SOSCapture]` lines in the `log_*.err.txt` files (scene state, `systemKeyboardShows`, crashes).
+   - If any screen shows a **black screen**, **cut-off bars / letterboxing**, the **iOS system keyboard**, **two cursor rings at once**, or a **tilted panel**, fix the cause in the code at once, commit, push, and repeat the whole check, until all four screens are clean and the run produced `SpatialOS.ipa`.
+   - Simulator limits (not bugs): there is no camera, ARKit world tracking or gyroscope, so the home screen shows the 360° Lake world instead of the live room (`AppModel.worldTrackingAvailable == false`) and the VR hand feed reports `Cam: off`. A black frame is still a bug.

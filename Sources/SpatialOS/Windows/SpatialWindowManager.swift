@@ -602,10 +602,13 @@ final class SpatialWindowManager {
     ///     distance along the gaze / hand ray when it does not touch a window or panel.
     ///   - reticlePinch: 0…1 smoothed air-pinch amount (the ring tightens and glows even in empty air).
     ///   - reticleHandCursor: draw the reticle as the 3D air-hand cursor ring (halo + glow on pinch).
+    ///   - showGazeReticle: false while a hand is the active cursor — the gaze reticle is not drawn at all, so
+    ///     only one cursor is ever visible.
     func tick(dt: Float, now: CFTimeInterval, viewer: ViewerPose, gazeRay: Ray, lighting: RoomLighting,
               panels: [SpatialPanel] = [], environment: EnvironmentState = .none,
               dwell: Float = 0, reticleScale: Float = 1, reticleOverride: SIMD3<Float>? = nil,
               reticleFallbackDistance: Float? = nil, reticlePinch: Float = 0, reticleHandCursor: Bool = false,
+              showGazeReticle: Bool = true,
               handCursorPoint: SIMD3<Float>? = nil, handCursorPinch: Float = 0) {
         lastViewer = viewer
         lastLighting = lighting
@@ -666,6 +669,7 @@ final class SpatialWindowManager {
         if reticlePoint == nil, let distance = reticleFallbackDistance {
             reticlePoint = gazeRay.point(at: distance)
         }
+        if !showGazeReticle { reticlePoint = nil }
         let reticle = ReticleState(
             point: reticlePoint,
             normal: reticlePoint.map { simd_normalize(viewer.position - $0) } ?? SIMD3<Float>(0, 0, 1),

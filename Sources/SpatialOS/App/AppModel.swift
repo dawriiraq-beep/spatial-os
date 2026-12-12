@@ -20,6 +20,11 @@ enum TrackpadTarget: Equatable {
 final class AppModel {
     static let shared = AppModel()
 
+    /// ARKit world tracking exists on this device. False in the iOS Simulator (CI screenshots) and on hardware
+    /// without it: there is no camera room to show, so SpatialOS opens a 360° world on the gyro / fixed camera
+    /// path instead of a black camera backdrop, and never asks for the camera.
+    static let worldTrackingAvailable = ARWorldTrackingConfiguration.isSupported
+
     // MARK: Services
     let haptics: HapticsEngine
     let audio: SpatialAudioEngine
@@ -44,7 +49,6 @@ final class AppModel {
     /// System photo picker for the gallery (handheld).
     var showPhotosPicker = false
     var showSettings = false
-    var showURLEntry = false
     var showWorkspaces = false
     /// Saved Spatial Workspaces (newest first).
     private(set) var workspaces: [SpatialWorkspace] = []
@@ -127,6 +131,15 @@ final class AppModel {
     @ObservationIgnored private var windowAnchors: [UUID: UUID] = [:]   // anchor id → window id
     @ObservationIgnored private var lastPanelHit: PanelHit?
     @ObservationIgnored private var lastWindowHit: WindowHit?
+    /// Uptime of the newest VR hand-camera frame (diagnostics strip).
+    @ObservationIgnored private var lastVRCameraFrame: TimeInterval = 0
+    /// Targets under the VR air-hand ray (volume-button clicks go here while the hand is the cursor).
+    @ObservationIgnored private var lastHandPanelHit: PanelHit?
+    @ObservationIgnored private var lastHandWindowHit: WindowHit?
+    /// Last time the camera saw a hand. The gaze reticle stays hidden until the hand has been gone for
+    /// `gazeReturnDelay`, so exactly one cursor is on screen (and in each VR eye) at any time.
+    @ObservationIgnored private var lastHandSeen: CFTimeInterval = -.greatestFiniteMagnitude
+    static let gazeReturnDelay: CFTimeInterval = 0.8
     private(set) var trackingFrozen = false
     /// Mirrors `panels.home.isOpen` for SwiftUI (the dock's Apps glyph).
     private(set) var homeOpen = false
@@ -327,12 +340,20 @@ final class AppModel {
     func attach(arView view: ARView) {
         arView = view
         view.automaticallyConfigureSession = false
-        // Always launch into the live room: AR camera mode, camera-feed background, 0 % immersion.
-        view.cameraMode = .ar
-        view.environment.background = .cameraFeed()
+        // Always launch into the live room: AR camera mode, camera-feed background, 0 % immersion. Without
+        // ARKit world tracking (Simulator) the view starts non-AR and `showWorldWithoutCamera` opens a world.
+        if Self.worldTrackingAvailable {
+            view.cameraMode = .ar
+            view.environment.background = .cameraFeed()
+        } else {
+            view.cameraMode = .nonAR
+            view.environment.background = .color(.black)
+        }
         view.renderOptions.insert(.disableMotionBlur)
         view.renderOptions.insert(.disableDepthOfField)
-        view.environment.sceneUnderstanding.options = [.occlusion, .receivesLighting]
+        if Self.worldTrackingAvailable {
+            view.environment.sceneUnderstanding.options = [.occlusion, .receivesLighting]
+        }
         view.environment.lighting.intensityExponent = 0.8
         ar.attach(to: view)
         let anchor = AnchorEntity(world: .zero)
@@ -358,15 +379,21 @@ final class AppModel {
         UIDevice.current.isBatteryMonitoringEnabled = true
         // Launch state: the live camera feed only — 0 % immersion, no 360° world, no grey backdrop.
         environments.resetToPassthrough()
-        // The camera starts synchronously, before anything else is loaded (the saved room map follows in the
-        // background and relocalizes the session when it arrives).
-        startCameraWhenAuthorized()
+        if Self.worldTrackingAvailable {
+            // The camera starts synchronously, before anything else is loaded (the saved room map follows in
+            // the background and relocalizes the session when it arrives).
+            startCameraWhenAuthorized()
+        } else {
+            showWorldWithoutCamera()
+        }
         Task { [weak self] in
             let saved = await WorldMapStore.shared.loadWorkspaces()
             self?.workspaces = saved
         }
         driver.onTick = { [weak self] link in self?.tick(link) }
         driver.start()
+        // CI simulator screenshots only (`-SOSCapture <scene>` launch argument); a no-op otherwise.
+        ScreenshotDirector.shared.runIfRequested(model: self)
     }
 
     /// Runs ARKit at once when camera access is granted; asks first when it was never asked; otherwise shows
@@ -393,6 +420,38 @@ final class AppModel {
         @unknown default:
             ar.start(restoringSavedMap: true)
         }
+    }
+
+    /// No ARKit world tracking (Simulator): a full 360° world on the gyro / fixed non-AR camera, never a black
+    /// camera backdrop. ARKit is not run and the camera is never requested.
+    private func showWorldWithoutCamera() {
+        if environments.current == nil { environments.select(.lake) }
+        environments.setImmersion(1)
+        updatePowerPolicy()
+        if !arSuspended {
+            arSuspended = true
+            motionHead.start(from: matrix_identity_float4x4)
+            setPrimaryViewGyroscopic(true)
+        }
+    }
+
+    /// One line for the top-left diagnostics strip: camera, hand tracking and VR state.
+    var diagnosticsText: String {
+        let uptime = ProcessInfo.processInfo.systemUptime
+        let cam: String
+        if cameraAccessDenied || ar.cameraDenied {
+            cam = "denied"
+        } else if vrActive {
+            cam = uptime - lastVRCameraFrame < 1 ? "hand 15fps" : "off"
+        } else if !Self.worldTrackingAvailable {
+            cam = "none"
+        } else if arSuspended {
+            cam = "off (world)"
+        } else {
+            cam = uptime - ar.lastFrameUptime < 1 ? "live" : "starting"
+        }
+        let hand = !hands.isEnabled ? "off" : (hands.handVisible ? "seen" : "–")
+        return "Cam: \(cam) | Hand: \(hand) | VR: \(vrActive ? "on" : "off")"
     }
 
     /// "Open Settings" on the camera-access card.
@@ -496,7 +555,7 @@ final class AppModel {
     private func updatePowerPolicy() {
         let fullWorld = environments.wantsFullImmersion && ar.hasHadNormalTracking
             && (arSuspended || environments.immersion >= 0.97)
-        let wantSuspended = !glassesActive && (vrActive || fullWorld)
+        let wantSuspended = !glassesActive && (vrActive || fullWorld || !Self.worldTrackingAvailable)
         if wantSuspended && !arSuspended {
             // Continue from ARKit's head pose (same position and heading).
             let from = ar.cameraTransform
@@ -522,6 +581,10 @@ final class AppModel {
     /// Live camera, now: no world, 0 % immersion, AR camera mode with the camera-feed background, ARKit
     /// running (re-run even if it already was, so a stalled camera never leaves a grey / frozen backdrop).
     private func restoreLivePassthrough() {
+        guard Self.worldTrackingAvailable else {
+            showWorldWithoutCamera()             // no camera room on this device: back to the 360° world
+            return
+        }
         environments.resetToPassthrough()
         let wasSuspended = arSuspended
         updatePowerPolicy()                      // resumes ARKit when it was suspended
@@ -540,6 +603,7 @@ final class AppModel {
             view.cameraMode = .nonAR
             view.environment.background = .color(.black)
         } else {
+            guard Self.worldTrackingAvailable else { return }   // no AR camera to return to (Simulator)
             primaryCameraAnchor.isEnabled = false
             if view.cameraMode != .ar { view.cameraMode = .ar }
             view.environment.background = .cameraFeed()
@@ -553,9 +617,13 @@ final class AppModel {
         guard now - lastGazeClick > 0.25 else { return }
         lastGazeClick = now
         haptics.softClick()
-        if let ph = lastPanelHit, let button = ph.button {
+        // While the air hand is the cursor (gaze reticle hidden), the click goes where the hand points.
+        let handIsCursor = vrActive && handCursorOwnsPointer && (lastHandPanelHit != nil || lastHandWindowHit != nil)
+        let panelTarget = handIsCursor ? lastHandPanelHit : lastPanelHit
+        let windowTarget = handIsCursor ? (lastHandPanelHit == nil ? lastHandWindowHit : nil) : lastWindowHit
+        if let ph = panelTarget, let button = ph.button {
             handlePanelButton(panel: ph.panel.id, button: button.id)
-        } else if let wh = lastWindowHit, let w = windows.window(wh.windowID) {
+        } else if let wh = windowTarget, let w = windows.window(wh.windowID) {
             switch wh.region {
             case .bar(let control?): windows.perform(control, on: w.id, viewer: currentViewer)
             case .content:
@@ -613,6 +681,7 @@ final class AppModel {
         let lighting = RoomLighting(ambient: lerp(smoothedLighting.ambient, world.ambient, world.weight),
                                     warmth: lerp(smoothedLighting.warmth, world.warmth, world.weight))
 
+        if hands.handVisible { lastHandSeen = now }
         let ray = hoverRay(viewer: viewer, dt: dt)
         let envState = environments.update(dt: dt, now: now, viewer: viewer.position, viewerForward: viewer.forward,
                                            pointerRay: ray)
@@ -636,18 +705,24 @@ final class AppModel {
         // 3D air cursor: a ring in space along the hand ray (on the window / panel it points at, else 1 m
         // out), tightening into a glowing ring while pinching. In the VR headset it is a second ring next to
         // the head-gaze reticle, drawn into both eyes.
-        let showHandCursor = !vrActive && !glassesActive && hands.handVisible && hands.cursor != nil
+        // Single active cursor: a visible hand hides the gaze reticle at once; it returns 0.8 s after the hand
+        // left. Handheld, the hand's cursor is the 2D fingertip ring (`HandCursorOverlay`); in the VR headset
+        // it is the 3D hand ring drawn into both eyes.
         handPinchVisual += ((hands.isPinching || hands.isTwoHand ? 1 : 0) - handPinchVisual) * smoothingFactor(rate: 18, dt: dt)
         if hands.handVisible { haptics.prepareClick() }
         vrHandRayNow = nil
+        lastHandPanelHit = nil
+        lastHandWindowHit = nil
         var vrHandPoint: SIMD3<Float>?
         if vrActive, hands.handVisible, let c = hands.cursor, let handRay = vrHandRay(c) {
             vrHandRayNow = handRay
             let windowDistance = windows.nearestHit(handRay)
             if let ph = panels.hit(handRay), ph.distance <= (windowDistance?.distance ?? .greatestFiniteMagnitude) {
                 vrHandPoint = ph.point
+                lastHandPanelHit = ph
             } else if let wh = windowDistance {
                 vrHandPoint = wh.point
+                lastHandWindowHit = wh
             } else {
                 vrHandPoint = handRay.point(at: 1.2)
             }
@@ -657,8 +732,8 @@ final class AppModel {
         windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: ray, lighting: lighting,
                      panels: panels.all, environment: envState, dwell: dwell,
                      reticleScale: vrActive ? 1.5 : 1, reticleOverride: panelWins ? panelHit?.point : nil,
-                     reticleFallbackDistance: vrActive ? 1.6 : (showHandCursor ? 1.0 : nil),
-                     reticlePinch: showHandCursor ? handPinchVisual : 0, reticleHandCursor: showHandCursor,
+                     reticleFallbackDistance: vrActive ? 1.6 : nil,
+                     showGazeReticle: !handCursorOwnsPointer,
                      handCursorPoint: vrHandPoint, handCursorPinch: handPinchVisual)
         if vrActive { vr.setViewer(viewer) }
     }
@@ -681,7 +756,14 @@ final class AppModel {
 
     /// Dwell click: always in VR; elsewhere only as the automatic fallback while no hand is visible.
     private var dwellEnabled: Bool {
-        vrActive || (dwellFallback && hands.isEnabled && !hands.handVisible && !glassesActive)
+        if handCursorOwnsPointer { return false }      // no dwell clicks without a visible gaze reticle
+        return vrActive || (dwellFallback && hands.isEnabled && !glassesActive)
+    }
+
+    /// A hand is visible now, or was within the last `gazeReturnDelay` seconds: the hand is the only cursor.
+    private var handCursorOwnsPointer: Bool {
+        guard !glassesActive else { return false }
+        return hands.handVisible || CACurrentMediaTime() - lastHandSeen < Self.gazeReturnDelay
     }
 
     /// Window the 3D keyboard docks under (the page / mirror it types into), if any.
@@ -843,7 +925,7 @@ final class AppModel {
     /// LiDAR occlusion would hide the 360° world behind real walls, so it is lifted while immersed.
     private func updateOcclusion(immersion: Float) {
         let want = immersion < 0.3
-        guard want != occlusionEnabled, let view = arView else { return }
+        guard Self.worldTrackingAvailable, want != occlusionEnabled, let view = arView else { return }
         occlusionEnabled = want
         view.environment.sceneUnderstanding.options = want ? [.occlusion, .receivesLighting] : [.receivesLighting]
     }
@@ -926,6 +1008,7 @@ final class AppModel {
     /// One 15 fps back-camera frame inside the headset → Vision hand pose (off the main thread).
     private func handleVRCameraFrame(_ frame: HandCameraFeed.Frame) {
         guard vrActive else { return }
+        lastVRCameraFrame = ProcessInfo.processInfo.systemUptime
         vrCameraFOV = frame.horizontalFOV
         if frame.width > 0, frame.height > 0 { vrHandViewport = CGSize(width: frame.width, height: frame.height) }
         hands.submit(pixelBuffer: frame.buffer, timestamp: frame.timestamp, orientation: interfaceOrientation,
