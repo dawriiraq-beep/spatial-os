@@ -7,9 +7,9 @@ import UIKit
 /// `AVCaptureEventInteraction` only receives the hardware buttons while an `AVCaptureSession` is actively
 /// capturing; with the camera off, a press just changes the system volume. This observer watches
 /// `AVAudioSession.outputVolume` instead: every change that is not our own reset is one press (+1 up, −1 down).
-/// After each press the volume is put back to its mid-point through a hidden `MPVolumeView` slider (which also
-/// keeps the system volume HUD out of the headset view), so presses keep registering at either end of the range
-/// and the user's volume is unchanged. The volume in effect before `start` is restored by `stop`.
+/// After each press the volume is put back to the user's own level (kept 0.1…0.9 so a press still registers at
+/// either end) through a hidden `MPVolumeView` slider, which also keeps the system volume HUD out of the headset
+/// view. The exact volume in effect before `start` is restored by `stop`.
 /// Whenever a capture session *is* running, the capture interaction consumes the press first and the volume never
 /// moves, so a press is never delivered twice.
 @MainActor
@@ -21,7 +21,8 @@ final class VolumeButtonObserver {
     private var savedVolume: Float?
     /// Value we last set ourselves; changes back to it are resets, not presses.
     private var expected: Float = 0.5
-    private static let midpoint: Float = 0.5
+    /// Level presses are reset to: the user's volume at `start`, kept away from 0 and 1.
+    private var restLevel: Float = 0.5
 
     var isRunning: Bool { observation != nil }
 
@@ -34,8 +35,10 @@ final class VolumeButtonObserver {
         volumeView.layoutIfNeeded()
         let session = AVAudioSession.sharedInstance()
         try? session.setActive(true)
-        savedVolume = session.outputVolume
-        setSystemVolume(Self.midpoint)
+        let current = session.outputVolume
+        savedVolume = current
+        restLevel = min(max(current, 0.1), 0.9)
+        setSystemVolume(restLevel)
         observation = session.observe(\.outputVolume, options: [.new]) { [weak self] _, change in
             guard let value = change.newValue else { return }
             Task { @MainActor in self?.volumeChanged(to: value) }
@@ -57,7 +60,7 @@ final class VolumeButtonObserver {
         // Our own reset (or a no-op notification): ignore.
         guard abs(delta) > 0.001 else { return }
         onPress?(delta > 0 ? +1 : -1)
-        setSystemVolume(Self.midpoint)
+        setSystemVolume(restLevel)
     }
 
     private func setSystemVolume(_ value: Float) {
