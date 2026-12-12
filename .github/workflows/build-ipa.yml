@@ -164,8 +164,12 @@ jobs:
           fi
           APP="build/SimDerivedData/Build/Products/Debug-iphonesimulator/SpatialOS.app"
           test -d "$APP"
+          # Simulator copy only (the device IPA is built by the other job and keeps them): SpringBoard refuses
+          # to open an app whose UIRequiredDeviceCapabilities (arkit, metal…) the simulated device lacks.
+          /usr/libexec/PlistBuddy -c "Delete :UIRequiredDeviceCapabilities" "$APP/Info.plist" || true
           # Ad-hoc signature (no team needed) so the arm64 simulator accepts the bundle.
           codesign --force --sign - --timestamp=none "$APP"
+          codesign --verify --verbose=2 "$APP"
           echo "APP=$APP" >> "$GITHUB_ENV"
 
       - name: Pick and boot an iPhone 16 Pro Max simulator
@@ -224,20 +228,27 @@ jobs:
         run: |
           set -o pipefail
           mkdir -p screens
+          OUT="$PWD/screens"
+          failures=0
           shoot() {
             local scene="$1" file="$2" wait="$3"
             xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
             sleep 2
-            if ! xcrun simctl launch --stdout="screens/log_${scene}.out.txt" --stderr="screens/log_${scene}.err.txt" \
+            if ! xcrun simctl launch --stdout="$OUT/log_${scene}.out.txt" --stderr="$OUT/log_${scene}.err.txt" \
                  "$UDID" "$BUNDLE_ID" -SOSCapture "$scene"; then
-              echo "::warning::launch failed for scene $scene"
+              echo "::error::SpatialOS failed to launch for scene $scene"
+              failures=$((failures + 1))
+              # Why SpringBoard / FrontBoard refused it.
+              xcrun simctl spawn "$UDID" log show --last 1m --style compact \
+                --predicate 'eventMessage CONTAINS[c] "spatialos"' 2>/dev/null | tail -n 40 | tee "$OUT/launch_denied_${scene}.txt"
             fi
             sleep "$wait"
             xcrun simctl io "$UDID" screenshot --type=png "screens/$file"
             if xcrun simctl spawn "$UDID" launchctl list 2>/dev/null | grep "$BUNDLE_ID" >/dev/null; then
               echo "$file: SpatialOS running"
             else
-              echo "::warning::SpatialOS was not running when $file was taken (crash?)"
+              echo "::error::SpatialOS was not running when $file was taken (crash?)"
+              failures=$((failures + 1))
             fi
             echo "---- $scene log ----"
             cat "screens/log_${scene}.err.txt" "screens/log_${scene}.out.txt" 2>/dev/null | grep -E "SOSCapture|error|Error|fatal" | head -40 || true
@@ -249,6 +260,7 @@ jobs:
           xcrun simctl terminate "$UDID" "$BUNDLE_ID" >/dev/null 2>&1 || true
           cp ~/Library/Logs/DiagnosticReports/SpatialOS* screens/ 2>/dev/null || true
           ls -la screens
+          if [ "$failures" -gt 0 ]; then echo "::error::$failures screen(s) did not show a running SpatialOS"; exit 1; fi
 
       - name: Upload simulator-screenshots
         if: always()
