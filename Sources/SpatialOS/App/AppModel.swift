@@ -26,6 +26,11 @@ final class AppModel {
     let mirror = MirrorSession()
     let glasses = GlassesManager.shared
     let primaryBinding = SpatialSceneBinding(isPrimary: true)
+    let environments = ImmersiveEnvironmentManager()
+    let vr = VRModeController()
+    let panels = PanelCoordinator()
+    let assistant = SpatialVisionAssistant()
+    let cameraControl = CameraControlBridge()
 
     // MARK: UI state
     var showQRScanner = false
@@ -42,6 +47,11 @@ final class AppModel {
         didSet { ar.enableFaceGaze = gazeEnabled }
     }
     private(set) var glassesActive = false
+    private(set) var vrActive = false
+    private(set) var answerState: AnswerCardState?
+    private(set) var notifications: [AppNotification] = []
+    /// Orientation the app currently allows (portrait; landscape-right inside a VR headset).
+    var orientationMask: UIInterfaceOrientationMask = .portrait
 
     // MARK: Runtime state
     @ObservationIgnored weak var arView: ARView?
@@ -58,6 +68,14 @@ final class AppModel {
     @ObservationIgnored private var toastTask: Task<Void, Never>?
     @ObservationIgnored private var trackpadDragging = false
     @ObservationIgnored private var started = false
+    @ObservationIgnored private var dwellTarget: String?
+    @ObservationIgnored private var dwellElapsed: Float = 0
+    @ObservationIgnored private var dwellCooldownUntil: CFTimeInterval = 0
+    @ObservationIgnored private var occlusionEnabled = true
+    @ObservationIgnored private var preVRHandsEnabled = true
+    static let dwellDuration: Float = 1.2
+    @ObservationIgnored private var cachedPanelState: PanelContentState?
+    @ObservationIgnored private var cachedPanelStateTime: CFTimeInterval = 0
 
     var handCursor: CGPoint? { hands.cursor }
 
@@ -75,8 +93,12 @@ final class AppModel {
 
     private func wireCallbacks() {
         ar.onFrame = { [weak self] frame in
-            guard let self, let view = self.arView else { return }
-            self.hands.submit(frame: frame, viewportSize: view.bounds.size)
+            guard let self else { return }
+            if self.vrActive {
+                self.vr.process(frame: frame, immersion: self.environments.immersion)
+            } else if let view = self.arView {
+                self.hands.submit(frame: frame, viewportSize: view.bounds.size)
+            }
         }
         ar.onReadyToRestoreLayout = { [weak self] in
             guard let self else { return }
@@ -103,6 +125,41 @@ final class AppModel {
         windows.onRequestTrackpad = { [weak self] _ in self?.trackpadTarget = .pc }
         windows.onWindowsChanged = { [weak self] in self?.scheduleLayoutSave() }
 
+        assistant.captureRoom = { [weak self] in
+            guard let self else { return nil }
+            return self.ar.latestJPEG(landscape: self.vrActive)
+        }
+        assistant.captureWindow = { [weak self] in
+            guard let self else { return nil }
+            let w = self.windows.window(self.windows.gazeWindowID) ?? self.windows.focusedWindow
+            return w?.content.texture.snapshotJPEG()
+        }
+        assistant.onStatus = { [weak self] message in self?.announce(message) }
+        assistant.onAnswer = { [weak self] question, answer in
+            guard let self else { return }
+            let arabic = LocalVisionAnalyzer.dominantLanguage(of: answer) == "ar"
+            self.answerState = AnswerCardState(question: question, answer: answer,
+                                               cloud: self.assistant.isCloudAnswer, speaking: false, arabic: arabic)
+            self.panels.showAnswer(until: CACurrentMediaTime() + 40)
+        }
+
+        cameraControl.onDepth = { [weak self] distance in
+            guard let self, let id = self.windows.focusedWindow?.id else { return }
+            self.windows.setDistance(id, to: distance, viewer: self.currentViewer)
+        }
+        cameraControl.onImmersionIndex = { [weak self] index in
+            self?.environments.setImmersion(Float(index) / 4)
+        }
+        cameraControl.onPin = { [weak self] in
+            guard let self, let w = self.windows.focusedWindow else { return }
+            let pinned = self.windows.togglePin(w.id)
+            self.announce(pinned ? "\(w.title) pinned" : "\(w.title) unpinned")
+        }
+        cameraControl.onNudge = { [weak self] direction in
+            guard let self, let id = self.windows.focusedWindow?.id else { return }
+            self.windows.nudgeDistance(id, by: Float(direction) * 0.2, viewer: self.currentViewer)
+        }
+
         glasses.onConnected = { [weak self] controller in self?.enterGlassesMode(controller) }
         glasses.onDisconnected = { [weak self] in self?.exitGlassesMode() }
     }
@@ -121,6 +178,7 @@ final class AppModel {
         anchor.addChild(primaryBinding.root)
         view.scene.addAnchor(anchor)
         applyDebugOptions()
+        cameraControl.install(on: view)
         startIfNeeded()
     }
 
@@ -130,6 +188,8 @@ final class AppModel {
         audio.start()
         glasses.startMonitoring()
         ar.enableFaceGaze = gazeEnabled
+        cameraControl.configureControls(depth: 1.6, immersionIndex: 0)
+        UIDevice.current.isBatteryMonitoringEnabled = true
         Task { await ar.start(restoringSavedMap: true) }
         driver.onTick = { [weak self] link in self?.tick(link) }
         driver.start()
@@ -178,7 +238,166 @@ final class AppModel {
         let k = smoothingFactor(rate: 2, dt: dt)
         smoothedLighting = RoomLighting(ambient: lerp(smoothedLighting.ambient, target.ambient, k),
                                         warmth: lerp(smoothedLighting.warmth, target.warmth, k))
-        windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: hoverRay(viewer: viewer, dt: dt), lighting: smoothedLighting)
+
+        let ray = hoverRay(viewer: viewer, dt: dt)
+        let envState = environments.update(dt: dt, now: now, viewer: viewer.position, windows: windows.windows,
+                                           focusedID: windows.gazeWindowID ?? windows.focusedID, pointerRay: ray)
+        updateOcclusion(immersion: environments.immersion)
+
+        panels.update(dt: dt, now: now, viewer: viewer, state: panelState(now: now))
+        let panelHit = panelInteractionEnabled ? panels.hit(ray) : nil
+        let windowHit = windows.nearestHit(ray)
+        let panelWins = panelHit != nil && panelHit!.distance <= (windowHit?.distance ?? .greatestFiniteMagnitude)
+        for p in panels.all { p.hoverGlow += (((panelWins && panelHit?.panel === p) ? 1 : 0) - p.hoverGlow) * 0.2 }
+        let dwell = updateDwell(dt: dt, now: now, panelHit: panelWins ? panelHit : nil, windowHit: windowHit)
+
+        windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: ray, lighting: smoothedLighting,
+                     panels: panels.all, environment: envState, dwell: dwell,
+                     reticleScale: vrActive ? 1.5 : 1, reticleOverride: panelWins ? panelHit?.point : nil)
+        if vrActive { vr.setViewer(viewer) }
+    }
+
+    // MARK: Panels, dwell click, VR
+
+    private var panelInteractionEnabled: Bool { vrActive || glassesActive || panels.answer.opacity > 0.3 }
+    private var dwellEnabled: Bool { vrActive }
+
+    private func panelState(now: CFTimeInterval) -> PanelContentState {
+        if let cached = cachedPanelState, now - cachedPanelStateTime < 0.25 { return cached }
+        let state = buildPanelState()
+        cachedPanelState = state
+        cachedPanelStateTime = now
+        return state
+    }
+
+    private func buildPanelState() -> PanelContentState {
+        let formatter = Self.clockFormatter
+        let level = UIDevice.current.batteryLevel
+        let battery = level < 0 ? 100 : Int((level * 100).rounded())
+        let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
+        let focused = windows.focusedWindow
+        let cc = ControlCenterState(
+            time: formatter.string(from: Date()),
+            batteryPercent: battery,
+            charging: charging,
+            environmentTitle: environments.current?.title ?? "World",
+            immersionPercent: Int((environments.immersionTarget * 100).rounded()),
+            notifications: notifications.prefix(3).map(\.text),
+            listening: assistant.phase == .listening,
+            cinema: focused?.isCinema ?? false)
+        var answer = answerState
+        answer?.speaking = assistant.phase == .speaking
+        return PanelContentState(
+            controlCenter: cc,
+            calibration: CalibrationState(ipdMillimeters: vr.ipdMillimeters, lensStrength: vr.lensStrength),
+            answer: answer,
+            controlCenterEnabled: vrActive || glassesActive)
+    }
+
+    private static let clockFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm"
+        return f
+    }()
+
+    /// Gaze-dwell click: stare at a button for 1.2 s and it fires (glass click + haptic).
+    private func updateDwell(dt: Float, now: CFTimeInterval, panelHit: PanelHit?, windowHit: WindowHit?) -> Float {
+        guard dwellEnabled else {
+            dwellTarget = nil
+            dwellElapsed = 0
+            return 0
+        }
+        var key: String?
+        if let ph = panelHit, let button = ph.button {
+            key = "p|\(ph.panel.id)|\(button.id)"
+        } else if panelHit == nil, let wh = windowHit, case .bar(let control?) = wh.region {
+            key = "w|\(wh.windowID.uuidString)|\(control.rawValue)"
+        }
+        if key != dwellTarget {
+            dwellTarget = key
+            dwellElapsed = 0
+        }
+        guard key != nil, now >= dwellCooldownUntil else { return 0 }
+        dwellElapsed += dt
+        if dwellElapsed >= Self.dwellDuration {
+            dwellElapsed = 0
+            dwellCooldownUntil = now + 0.9
+            haptics.play(.tap)
+            audio.playUI(.glassClick, at: panelHit?.point ?? windowHit?.point ?? currentViewer.position)
+            if let ph = panelHit, let button = ph.button {
+                handlePanelButton(panel: ph.panel.id, button: button.id)
+            } else if let wh = windowHit, case .bar(let control?) = wh.region {
+                windows.perform(control, on: wh.windowID, viewer: currentViewer)
+            }
+            return 1
+        }
+        return min(dwellElapsed / Self.dwellDuration, 1)
+    }
+
+    func handlePanelButton(panel: String, button: String) {
+        switch (panel, button) {
+        case ("control-center", "home"): arrange()
+        case ("control-center", "environment"): environments.cycle()
+        case ("control-center", "assistant"): assistant.toggleListening()
+        case ("control-center", "cinema"):
+            if let w = windows.focusedWindow { windows.toggleCinema(w.id, viewer: currentViewer) }
+        case ("control-center", "dimmer"): environments.nudgeImmersion(by: -0.1)
+        case ("control-center", "brighter"): environments.nudgeImmersion(by: 0.1)
+        case ("control-center", "power"):
+            if vrActive { exitVR() }
+        case ("calibration", "ipd-"): vr.ipdMillimeters -= 1
+        case ("calibration", "ipd+"): vr.ipdMillimeters += 1
+        case ("calibration", "lens-"): vr.lensStrength -= 2
+        case ("calibration", "lens+"): vr.lensStrength += 2
+        case ("calibration", "done"): panels.hideCalibration()
+        case ("answer", "close"):
+            panels.hideAnswer()
+            assistant.stopSpeaking()
+        case ("answer", "speak"):
+            if assistant.phase == .speaking { assistant.stopSpeaking() } else { assistant.speak(assistant.answer) }
+        default: break
+        }
+    }
+
+    /// LiDAR occlusion would hide the 360° world behind real walls, so it is lifted while immersed.
+    private func updateOcclusion(immersion: Float) {
+        let want = immersion < 0.3
+        guard want != occlusionEnabled, let view = arView else { return }
+        occlusionEnabled = want
+        view.environment.sceneUnderstanding.options = want ? [.occlusion, .receivesLighting] : [.receivesLighting]
+    }
+
+    func enterVR() {
+        guard !vrActive, !glassesActive else { return }
+        preVRHandsEnabled = hands.isEnabled
+        hands.isEnabled = false
+        orientationMask = .landscapeRight
+        VRModeController.requestOrientation(landscape: true)
+        let controller = vr.start()
+        controller.onBindingsChanged = { [weak self] bindings in
+            self?.windows.bindings = bindings
+        }
+        controller.updateViewer(ViewerPose(transform: ar.cameraTransform))
+        vrActive = true
+        UIApplication.shared.isIdleTimerDisabled = true
+        panels.showCalibration(until: CACurrentMediaTime() + 14)
+        windows.arrangeInArc(viewer: currentViewer)
+        cameraControl.install(on: controller.view)
+        announce("VR mode — adjust IPD, then look at buttons to click")
+    }
+
+    func exitVR() {
+        guard vrActive else { return }
+        vrActive = false
+        vr.stop()
+        windows.bindings = [primaryBinding]
+        orientationMask = .portrait
+        VRModeController.requestOrientation(landscape: false)
+        hands.isEnabled = preVRHandsEnabled
+        UIApplication.shared.isIdleTimerDisabled = glassesActive
+        panels.hideCalibration()
+        dwellTarget = nil
+        announce("VR mode off")
     }
 
     /// Ray used for hover focus. Priority: glasses cursor → hand → eye gaze → device centre.
@@ -189,7 +408,7 @@ final class AppModel {
         if hands.handVisible, let c = hands.cursor, let ray = ray(through: c) {
             return ray
         }
-        if gazeEnabled, let sample = ar.gazeSample,
+        if gazeEnabled, !vrActive, let sample = ar.gazeSample,
            ProcessInfo.processInfo.systemUptime - sample.timestamp < 0.3 {
             let k = smoothingFactor(rate: 9, dt: dt)
             if let previous = smoothedGaze {
@@ -214,6 +433,12 @@ final class AppModel {
 
     func pointerBegan(screenPoint: CGPoint) {
         guard let r = ray(through: screenPoint) else { return }
+        if panelInteractionEnabled, let ph = panels.hit(r), let button = ph.button,
+           ph.distance <= (windows.nearestHit(r)?.distance ?? .greatestFiniteMagnitude) {
+            haptics.play(.tap)
+            handlePanelButton(panel: ph.panel.id, button: button.id)
+            return
+        }
         windows.pointerBegan(ray: r, viewer: currentViewer)
     }
 
@@ -292,6 +517,8 @@ final class AppModel {
     }
 
     func announce(_ message: String) {
+        notifications.insert(AppNotification(text: message, date: Date()), at: 0)
+        if notifications.count > 20 { notifications.removeLast(notifications.count - 20) }
         toast = message
         toastTask?.cancel()
         toastTask = Task { [weak self] in
@@ -497,4 +724,10 @@ final class AppModel {
     func exitTrackpad() {
         trackpadTarget = nil
     }
+}
+
+struct AppNotification: Identifiable, Equatable {
+    let id = UUID()
+    let text: String
+    let date: Date
 }

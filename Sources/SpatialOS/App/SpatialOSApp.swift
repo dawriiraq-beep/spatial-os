@@ -33,4 +33,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
         }
         return configuration
     }
+
+    /// Portrait normally; landscape-right while the phone sits inside a VR headset.
+    func application(_ application: UIApplication,
+                     supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
+        if window?.windowScene?.session.role == .windowExternalDisplayNonInteractive { return .all }
+        return AppModel.shared.orientationMask
+    }
 }

@@ -67,6 +67,11 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: CoreGraphics.framework
       - sdk: Accelerate.framework
+      - sdk: Speech.framework
+      - sdk: Translation.framework
+      - sdk: NaturalLanguage.framework
+      - sdk: Security.framework
+      - sdk: ImageIO.framework
     info:
       path: Config/Info.plist
       properties:
@@ -82,6 +87,7 @@ targets:
           - metal
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeRight
         UIRequiresFullScreen: true
         UIStatusBarHidden: true
         UIViewControllerBasedStatusBarAppearance: false
@@ -92,10 +98,11 @@ targets:
           - audio
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
-        NSCameraUsageDescription: "SpatialOS uses the camera for augmented-reality tracking, hand gestures and scanning the PC pairing QR code."
+        NSCameraUsageDescription: "SpatialOS uses the camera for augmented-reality tracking, VR passthrough, hand gestures, the Vision Co-Pilot and scanning the PC pairing QR code."
         NSLocalNetworkUsageDescription: "SpatialOS connects to your computer on the local network to mirror its screen."
         NSMotionUsageDescription: "SpatialOS uses motion sensors to keep windows anchored in your room."
-        NSMicrophoneUsageDescription: "SpatialOS configures the audio session for spatial sound playback."
+        NSMicrophoneUsageDescription: "SpatialOS listens to your voice commands for the Vision Co-Pilot assistant."
+        NSSpeechRecognitionUsageDescription: "SpatialOS converts your spoken questions (Arabic or English) into text for the Vision Co-Pilot assistant."
         NSFaceIDUsageDescription: "Face tracking is used for eye-gaze window focus. No biometric data is stored."
         NSPhotoLibraryAddUsageDescription: "Save captures taken inside SpatialOS."
         NSAppTransportSecurity:

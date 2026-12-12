@@ -1,5 +1,7 @@
 @preconcurrency import ARKit
 import Foundation
+import CoreImage
+import ImageIO
 import Observation
 import RealityKit
 import UIKit
@@ -32,6 +34,7 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     @ObservationIgnored private(set) var colorTemperature: Float = 6500
     @ObservationIgnored private(set) var gazeSample: GazeSample?
     @ObservationIgnored private(set) var trackingNormal = false
+    @ObservationIgnored private var lastCaptured: CVPixelBuffer?
     @ObservationIgnored private var mappingStatus: ARFrame.WorldMappingStatus = .notAvailable
     @ObservationIgnored private var autosaveTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRestore = false
@@ -92,6 +95,12 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         if enableFaceGaze, ARWorldTrackingConfiguration.supportsUserFaceTracking {
             config.userFaceTrackingEnabled = true
         }
+        // Hands / people stay in front of virtual content and feed the VR person overlay.
+        if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentationWithDepth) {
+            config.frameSemantics.insert(.personSegmentationWithDepth)
+        } else if ARWorldTrackingConfiguration.supportsFrameSemantics(.personSegmentation) {
+            config.frameSemantics.insert(.personSegmentation)
+        }
         config.initialWorldMap = initialMap
         return config
     }
@@ -136,6 +145,16 @@ final class ARSessionController: NSObject, ARSessionDelegate {
 
     func clearStatusMessage() { statusMessage = nil }
 
+    /// JPEG of the newest camera frame (max edge 1280 px), upright for the given interface orientation.
+    func latestJPEG(landscape: Bool) -> Data? {
+        guard let buffer = lastCaptured, let ci = MetalContext.ciContext else { return nil }
+        var image = CIImage(cvPixelBuffer: buffer)
+        if !landscape { image = image.oriented(.right) }
+        let scale = min(1, 1280 / max(image.extent.width, image.extent.height))
+        image = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        return ci.jpegRepresentation(of: image, colorSpace: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(), options: [:])
+    }
+
     // MARK: ARSessionDelegate
 
     nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
@@ -167,6 +186,7 @@ final class ARSessionController: NSObject, ARSessionDelegate {
 
     private func handle(frame: ARFrame) {
         cameraTransform = frame.camera.transform
+        lastCaptured = frame.capturedImage
         if let light = frame.lightEstimate {
             ambientIntensity = Float(light.ambientIntensity)
             colorTemperature = Float(light.ambientColorTemperature)

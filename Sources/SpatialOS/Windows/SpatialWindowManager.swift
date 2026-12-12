@@ -130,7 +130,7 @@ final class SpatialWindowManager {
 
     /// Lays all windows out on a horizontal arc centred on the viewer (multiple rows when crowded).
     func arrangeInArc(viewer: ViewerPose) {
-        let items = windows.filter { !$0.isCinema }
+        let items = windows.filter { !$0.isCinema && !$0.isPinned }
         guard !items.isEmpty else { return }
         let origin = viewer.position
         let forward = viewer.horizontalForward
@@ -211,13 +211,32 @@ final class SpatialWindowManager {
 
     /// Moves a window along the line to the viewer (negative delta = closer).
     func nudgeDistance(_ id: UUID, by delta: Float, viewer: ViewerPose, haptic: Bool = true) {
-        guard let w = window(id), !w.isCinema else { return }
+        guard let w = window(id), !w.isCinema, !w.isPinned else { return }
         let toWindow = w.targetPosition - viewer.position
         let distance = simd_length(toWindow)
         guard distance > 0.01 else { return }
         let newDistance = (distance + delta).clamped(to: 0.5...6)
         w.targetPosition = viewer.position + toWindow / distance * newDistance
         if haptic { haptics.play(.tap) }
+    }
+
+    /// Absolute distance (metres) from the viewer, used by the Camera Control depth slider.
+    func setDistance(_ id: UUID, to distance: Float, viewer: ViewerPose) {
+        guard let w = window(id), !w.isCinema, !w.isPinned else { return }
+        let toWindow = w.targetPosition - viewer.position
+        let current = simd_length(toWindow)
+        guard current > 0.01 else { return }
+        w.targetPosition = viewer.position + toWindow / current * distance.clamped(to: 0.5...6)
+    }
+
+    /// Locks / unlocks a window in 3D space. Returns the new state.
+    @discardableResult
+    func togglePin(_ id: UUID) -> Bool {
+        guard let w = window(id) else { return false }
+        w.isPinned.toggle()
+        haptics.play(.snap)
+        revision += 1
+        return w.isPinned
     }
 
     func perform(_ control: WindowControl, on id: UUID, viewer: ViewerPose) {
@@ -255,7 +274,7 @@ final class SpatialWindowManager {
         pinchAmount = 1
         haptics.play(.pinchDown)
         switch hit.region {
-        case .bezel where !w.isCinema:
+        case .bezel where !w.isCinema && !w.isPinned:
             active = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
                                    grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v)
         case .bezel, .content:
@@ -347,7 +366,9 @@ final class SpatialWindowManager {
 
     /// - Parameters:
     ///   - gazeRay: eye/head/pointer ray used for hover focus.
-    func tick(dt: Float, now: CFTimeInterval, viewer: ViewerPose, gazeRay: Ray, lighting: RoomLighting) {
+    func tick(dt: Float, now: CFTimeInterval, viewer: ViewerPose, gazeRay: Ray, lighting: RoomLighting,
+              panels: [SpatialPanel] = [], environment: EnvironmentState = .none,
+              dwell: Float = 0, reticleScale: Float = 1, reticleOverride: SIMD3<Float>? = nil) {
         lastViewer = viewer
         lastLighting = lighting
         let poseK = smoothingFactor(rate: 14, dt: dt)
@@ -398,13 +419,16 @@ final class SpatialWindowManager {
         }
         audio.update(listener: viewer.transform, windows: windows, dt: dt)
 
-        let reticle = SpatialSceneBinding.ReticleState(
-            point: hit?.point,
-            normal: hit.map { simd_normalize(viewer.position - $0.point) } ?? SIMD3<Float>(0, 0, 1),
+        let reticlePoint = reticleOverride ?? hit?.point
+        let reticle = ReticleState(
+            point: reticlePoint,
+            normal: reticlePoint.map { simd_normalize(viewer.position - $0) } ?? SIMD3<Float>(0, 0, 1),
             viewer: viewer.position,
-            pinch: pinchAmount)
+            pinch: pinchAmount,
+            dwell: dwell,
+            sizeScale: reticleScale)
         for binding in bindings {
-            binding.sync(windows: windows, lighting: lighting, reticle: reticle)
+            binding.sync(windows: windows, lighting: lighting, reticle: reticle, panels: panels, environment: environment)
         }
     }
 

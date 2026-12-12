@@ -57,8 +57,12 @@ void glassSurface(realitykit::surface_parameters params)
     float focus   = clamp(cp.x, 0.0, 1.0);
     float ambient = clamp(cp.y, 0.0, 2.0);
     float warmth  = clamp(cp.z, -1.0, 1.0);
-    bool  isBar   = cp.w < 0.0;
-    float aspect  = max(abs(cp.w), 0.1);
+    // w > 50  → floating panel (aspect = w - 100, opacity in y); w < 0 → control bar; else window.
+    bool  isPanel = cp.w > 50.0;
+    bool  isBar   = cp.w < 0.0 || isPanel;
+    float panelOpacity = isPanel ? clamp(cp.y, 0.0, 1.0) : 1.0;
+    if (isPanel) { ambient = 1.0; }
+    float aspect  = max(isPanel ? (cp.w - 100.0) : abs(cp.w), 0.1);
     float time    = params.uniforms().time();
 
     // RealityKit uv origin is bottom-left; content textures are top-left.
@@ -68,7 +72,7 @@ void glassSurface(realitykit::surface_parameters params)
     // Normalised panel space: height == 1, width == aspect.
     float2 p = (tuv - 0.5) * float2(aspect, 1.0);
     float2 half_size = float2(aspect, 1.0) * 0.5;
-    float radius = isBar ? 0.5 : 0.045;
+    float radius = isPanel ? 0.06 : (isBar ? 0.5 : 0.045);
     float d = sdRoundedBox(p, half_size, radius);
 
     // Antialiased silhouette.
@@ -92,10 +96,10 @@ void glassSurface(realitykit::surface_parameters params)
     if (isBar) {
         // Floating glass control bar: pill of frosted glass with the artwork on top.
         float grain = valueNoise(p * 90.0 + time * 0.03);
-        float frost = 0.30 + 0.06 * grain;
+        float frost = (isPanel ? 0.46 : 0.30) + 0.06 * grain;
         float edge = smoothstep(0.0, -0.05, d);
         float rim  = (1.0 - edge) * inside;
-        float alpha = inside * mix(frost, 1.0, tex.a);
+        float alpha = inside * mix(frost, 1.0, tex.a) * panelOpacity;
         float3 glassBase = roomTint * (0.10 + 0.05 * roomLight);
         float3 emissive = mix(glassBase, texLinear, tex.a) + roomTint * rim * (0.35 + 0.5 * focus) * roomLight;
 
@@ -164,7 +168,9 @@ void glassSurface(realitykit::surface_parameters params)
 void reticleSurface(realitykit::surface_parameters params)
 {
     auto surface = params.surface();
-    float pinch = clamp(params.uniforms().custom_parameter().x, 0.0, 1.0);
+    float4 rp = params.uniforms().custom_parameter();
+    float pinch = clamp(rp.x, 0.0, 1.0);
+    float dwell = clamp(rp.y, 0.0, 1.0);
     float time = params.uniforms().time();
     float2 uv = params.geometry().uv0();
     float2 c = uv - 0.5;
@@ -173,8 +179,14 @@ void reticleSurface(realitykit::surface_parameters params)
     float ringR = mix(0.78, 0.46, pinch) + 0.03 * breathe * (1.0 - pinch);
     float ring = smoothstep(0.10, 0.0, abs(r - ringR));
     float dotMask = smoothstep(0.16, 0.10, r) * (0.5 + 0.5 * pinch);
-    float a = clamp(ring + dotMask, 0.0, 1.0) * (1.0 - smoothstep(0.92, 1.0, r));
-    float3 color = mix(float3(1.0), float3(0.55, 0.85, 1.0), pinch);
+    // Dwell-click progress: clockwise arc from 12 o'clock on the outer ring.
+    float t = atan2(c.x, c.y) / 6.2831853;
+    if (t < 0.0) { t += 1.0; }
+    float arcMask = (dwell > 0.001 && t <= dwell) ? 1.0 : 0.0;
+    float arcTrack = smoothstep(0.05, 0.0, abs(r - 0.9)) * 0.25;
+    float arc = smoothstep(0.07, 0.0, abs(r - 0.9)) * arcMask;
+    float a = clamp(ring + dotMask + arcTrack + arc, 0.0, 1.0) * (1.0 - smoothstep(0.97, 1.0, r));
+    float3 color = mix(float3(1.0), float3(0.55, 0.85, 1.0), max(pinch, arc));
     surface.set_base_color(half3(0.0));
     surface.set_emissive_color(half3(color * 1.4));
     surface.set_opacity(half(a));

@@ -129,6 +129,8 @@ final class SpatialWindow: Identifiable {
     private var restorePose: (SIMD3<Float>, simd_quatf, Float, WindowGeometry)?
     let flatWidth: Float
 
+    /// Locked in place (Camera Control full press): ignores drag, depth changes and auto-arrange.
+    var isPinned = false
     var focus: Float = 0               // smoothed glow 0…1
     var attention: Float = 0           // smoothed audio attention 0…1
     var lastInteraction: CFTimeInterval = 0

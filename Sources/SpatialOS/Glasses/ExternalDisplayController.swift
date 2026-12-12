@@ -2,23 +2,45 @@ import ARKit
 import RealityKit
 import UIKit
 
-/// Renders the spatial scene on the USB-C glasses display (mono, or side-by-side stereo for glasses
-/// that expand a 2× wide signal into two eyes).
+/// Stereoscopic scene renderer: one ARView per eye (side-by-side). Used for
+///  • USB-C glasses (external display, optional SBS), and
+///  • the phone's own screen inside a VR headset (head-tracked by ARKit, camera passthrough layers,
+///    IPD calibration and lens-distortion correction).
 @MainActor
 final class ExternalDisplayController: UIViewController {
     private(set) var bindings: [SpatialSceneBinding] = []
     private var arViews: [ARView] = []
+    private var baseLayers: [UIView] = []
+    private var personLayers: [UIView] = []
     private var cameras: [PerspectiveCamera] = []
     private var viewer = ViewerPose(transform: matrix_identity_float4x4)
+    private var lensPass: LensDistortionPass?
+    /// Lens pass shared with the passthrough renderer so both layers are distorted identically.
+    var lensPassForPassthrough: LensDistortionPass? { lensPass }
 
     var stereoSideBySide = false {
         didSet { if oldValue != stereoSideBySide, isViewLoaded { rebuild() } }
     }
-    /// Vertical field of view of the glasses in degrees.
+    /// Vertical field of view per eye, degrees.
     var verticalFieldOfView: Float = 26 {
-        didSet { applyFieldOfView() }
+        didSet { for c in cameras { c.camera.fieldOfViewInDegrees = verticalFieldOfView } }
     }
-    let eyeSeparation: Float = 0.064
+    /// Camera passthrough layers (VR mode).
+    var passthroughEnabled = false {
+        didSet { if oldValue != passthroughEnabled, isViewLoaded { rebuild() } }
+    }
+    /// Follow the full 6-DoF pose (VR, phone on the head) instead of a level, fixed viewer.
+    var followsFullPose = false
+    /// Distance between the eyes in metres (55…72 mm in VR mode).
+    var eyeSeparation: Float = 0.064 {
+        didSet { updateViewer(viewer) }
+    }
+    /// Lens distortion strength (0 = off).
+    var lensStrength: Float = 0 {
+        didSet { lensPass?.strength = lensStrength }
+    }
+
+    var onBindingsChanged: (@MainActor ([SpatialSceneBinding]) -> Void)?
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -32,62 +54,81 @@ final class ExternalDisplayController: UIViewController {
     }
 
     override var prefersStatusBarHidden: Bool { true }
+    override var prefersHomeIndicatorAutoHidden: Bool { true }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { passthroughEnabled ? .landscapeRight : .all }
 
     private func rebuild() {
         for v in arViews { v.removeFromSuperview() }
-        arViews.removeAll()
-        cameras.removeAll()
-        bindings.removeAll()
+        for v in baseLayers + personLayers { v.removeFromSuperview() }
+        arViews.removeAll(); baseLayers.removeAll(); personLayers.removeAll()
+        cameras.removeAll(); bindings.removeAll()
+        lensPass = (passthroughEnabled || lensStrength != 0) ? LensDistortionPass(strength: lensStrength) : nil
 
         let count = stereoSideBySide ? 2 : 1
         for _ in 0..<count {
+            let base = UIView()
+            base.layer.contentsGravity = .resizeAspectFill
+            base.clipsToBounds = true
+            base.isUserInteractionEnabled = false
+            if passthroughEnabled { view.addSubview(base) }
+
             let arView = ARView(frame: .zero, cameraMode: .nonAR, automaticallyConfigureSession: false)
-            arView.environment.background = .color(.black)
+            arView.environment.background = passthroughEnabled ? .color(.clear) : .color(.black)
+            arView.backgroundColor = passthroughEnabled ? .clear : .black
+            arView.isOpaque = !passthroughEnabled
             arView.renderOptions.insert(.disableMotionBlur)
             arView.renderOptions.insert(.disableDepthOfField)
             arView.isUserInteractionEnabled = false
+            if let pass = lensPass {
+                arView.renderCallbacks.postProcess = { @Sendable context in pass.encode(context) }
+            }
             view.addSubview(arView)
+
+            let person = UIView()
+            person.layer.contentsGravity = .resizeAspectFill
+            person.clipsToBounds = true
+            person.isUserInteractionEnabled = false
+            if passthroughEnabled { view.addSubview(person) }
 
             let anchor = AnchorEntity(world: .zero)
             let camera = PerspectiveCamera()
             camera.camera.fieldOfViewInDegrees = verticalFieldOfView
             camera.camera.near = 0.05
-            camera.camera.far = 60
+            camera.camera.far = 80
             let binding = SpatialSceneBinding(isPrimary: false)
             anchor.addChild(camera)
             anchor.addChild(binding.root)
             arView.scene.addAnchor(anchor)
 
-            arViews.append(arView)
-            cameras.append(camera)
-            bindings.append(binding)
+            arViews.append(arView); baseLayers.append(base); personLayers.append(person)
+            cameras.append(camera); bindings.append(binding)
         }
         layoutViews()
         updateViewer(viewer)
         onBindingsChanged?(bindings)
     }
 
-    var onBindingsChanged: (@MainActor ([SpatialSceneBinding]) -> Void)?
-
     private func layoutViews() {
         let bounds = view.bounds
-        if arViews.count == 2 {
-            arViews[0].frame = CGRect(x: 0, y: 0, width: bounds.width / 2, height: bounds.height)
-            arViews[1].frame = CGRect(x: bounds.width / 2, y: 0, width: bounds.width / 2, height: bounds.height)
-        } else {
-            arViews.first?.frame = bounds
+        let count = max(arViews.count, 1)
+        let w = bounds.width / CGFloat(count)
+        for i in 0..<arViews.count {
+            let frame = CGRect(x: CGFloat(i) * w, y: 0, width: w, height: bounds.height)
+            arViews[i].frame = frame
+            if i < baseLayers.count { baseLayers[i].frame = frame }
+            if i < personLayers.count { personLayers[i].frame = frame }
         }
     }
 
-    private func applyFieldOfView() {
-        for c in cameras { c.camera.fieldOfViewInDegrees = verticalFieldOfView }
-    }
-
-    /// Places the virtual head (level with the horizon) at `pose`.
+    /// Places the virtual head at `pose` (level with the horizon unless `followsFullPose`).
     func updateViewer(_ pose: ViewerPose) {
         viewer = pose
-        let forward = pose.horizontalForward
-        let rotation = yawFacing(-forward)
+        let rotation: simd_quatf
+        if followsFullPose {
+            rotation = simd_quatf(pose.transform)
+        } else {
+            rotation = yawFacing(-pose.horizontalForward)
+        }
         let right = rotation.act(SIMD3<Float>(1, 0, 0))
         for (index, camera) in cameras.enumerated() {
             var offset: Float = 0
@@ -98,11 +139,30 @@ final class ExternalDisplayController: UIViewController {
 
     var currentViewer: ViewerPose { viewer }
 
+    /// Updates the camera passthrough layers (same picture in both eyes).
+    func setPassthrough(base: CGImage?, person: CGImage?, personAlpha: Float) {
+        for v in baseLayers { v.layer.contents = base }
+        for v in personLayers {
+            v.layer.contents = person
+            v.alpha = CGFloat(personAlpha)
+        }
+    }
+
+    /// Size of one eye's viewport in points.
+    var eyeViewportSize: CGSize {
+        arViews.first?.bounds.size ?? view.bounds.size
+    }
+
     /// World ray through a normalized (0…1, origin top-left) point of the left / mono image.
     func ray(throughNormalized point: CGPoint) -> Ray? {
         guard let arView = arViews.first, arView.bounds.width > 0 else { return nil }
         let p = CGPoint(x: point.x * arView.bounds.width, y: point.y * arView.bounds.height)
         guard let r = arView.ray(through: p) else { return nil }
         return Ray(origin: r.origin, direction: r.direction)
+    }
+
+    /// Attaches a physical-button interaction (Camera Control / volume) to this view.
+    func addInteraction(_ interaction: UIInteraction) {
+        view.addInteraction(interaction)
     }
 }

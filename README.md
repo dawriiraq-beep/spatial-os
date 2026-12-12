@@ -41,6 +41,18 @@ allow the host through the firewall on first run (default port `47800`).
 
 Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` / `pc-host/src/protocol.rs`.
 
+## VR headset, worlds & assistant (Phase 7)
+
+* **VR Mode** (dock): landscape side-by-side stereo for a phone-in-headset viewer. Calibrate IPD (55–72 mm) and
+  lens correction on the floating bar, then control everything hands-free: look at a button for 1.2 s (ring fills,
+  glass click + haptic). Look down for the Control Center (apps, worlds, assistant, clock, battery, notifications).
+* **Worlds**: IMAX hall, night summit with aurora, cosmic nebula, rainy zen garden. Immersion Dial 0–100 %
+  (HUD knob, Control Center, or Camera Control picker). Hands and people stay visible via ARKit segmentation.
+* **Vision Co-Pilot**: tap the mic (or dwell on it) and ask in Arabic — "اقرأ", "ترجم", "اشرح ما أمامي".
+  Reading / translating / describing works offline; add an OpenAI or Gemini key in Settings for free-form questions.
+* **Camera Control / volume**: swipe Camera Control for Window Depth and Immersion; full press pins the window;
+  volume up / down pushes / pulls the selected window.
+
 ## Controls
 
 * **Look** at a window (front-camera eye gaze) → frame glows, haptic tick, audio rises; others duck.

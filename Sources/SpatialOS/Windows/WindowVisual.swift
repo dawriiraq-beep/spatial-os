@@ -16,7 +16,7 @@ final class WindowVisual {
     private var appliedPanelParams = SIMD4<Float>(repeating: -999)
     private var appliedBarParams = SIMD4<Float>(repeating: -999)
 
-    init(window: SpatialWindow, castsShadow: Bool) throws {
+    init(window: SpatialWindow, castsShadow: Bool, sortGroup: ModelSortGroup) throws {
         windowID = window.id
         let placeholder = window.content.texture.resource
         panelMaterial = try GlassMaterial.make(texture: placeholder, aspect: window.geometry.aspect, barMode: false)
@@ -36,6 +36,8 @@ final class WindowVisual {
         if castsShadow {
             panel.components.set(GroundingShadowComponent(castsShadow: true))
         }
+        panel.components.set(ModelSortGroupComponent(group: sortGroup, order: 0))
+        bar.components.set(ModelSortGroupComponent(group: sortGroup, order: 1))
         root.addChild(panel)
         root.addChild(bar)
         appliedGeometryRevision = window.geometryRevision
@@ -90,87 +92,3 @@ final class WindowVisual {
     }
 }
 
-/// Soft ring that follows the gaze / pointer hit point on a window.
-@MainActor
-final class ReticleEntity {
-    let entity = ModelEntity()
-    private var material: CustomMaterial?
-    private var lastPinch: Float = -1
-
-    init() {
-        let mesh = MeshResource.generatePlane(width: 0.05, height: 0.05)
-        if let m = try? GlassMaterial.makeReticle() {
-            material = m
-            entity.model = ModelComponent(mesh: mesh, materials: [m])
-        } else {
-            var fallback = UnlitMaterial(color: UIColor(white: 1, alpha: 0.8))
-            fallback.blending = .transparent(opacity: 0.8)
-            entity.model = ModelComponent(mesh: mesh, materials: [fallback])
-        }
-        entity.isEnabled = false
-    }
-
-    func update(point: SIMD3<Float>?, normalTowardViewer: SIMD3<Float>, viewer: SIMD3<Float>, pinch: Float) {
-        guard let point else {
-            entity.isEnabled = false
-            return
-        }
-        entity.isEnabled = true
-        let distance = max(simd_length(viewer - point), 0.3)
-        let position = point + normalTowardViewer * 0.006
-        entity.position = position
-        entity.scale = SIMD3<Float>(repeating: distance * 0.55)
-        entity.look(at: viewer, from: position, relativeTo: nil)
-        if var m = material, abs(pinch - lastPinch) > 0.01 {
-            lastPinch = pinch
-            m.custom.value = SIMD4<Float>(pinch, 0, 0, 0)
-            material = m
-            entity.model?.materials = [m]
-        }
-    }
-}
-
-/// All visuals of one RealityKit scene root. The phone's ARView owns one; the USB-C glasses
-/// output owns one per eye.
-@MainActor
-final class SpatialSceneBinding {
-    let root = Entity()
-    let isPrimary: Bool
-    private var visuals: [UUID: WindowVisual] = [:]
-    private let reticle = ReticleEntity()
-
-    init(isPrimary: Bool) {
-        self.isPrimary = isPrimary
-        root.name = isPrimary ? "spatial-root-primary" : "spatial-root-external"
-        root.addChild(reticle.entity)
-    }
-
-    struct ReticleState {
-        var point: SIMD3<Float>?
-        var normal: SIMD3<Float>
-        var viewer: SIMD3<Float>
-        var pinch: Float
-    }
-
-    func sync(windows: [SpatialWindow], lighting: RoomLighting, reticle state: ReticleState) {
-        let liveIDs = Set(windows.map(\.id))
-        for (id, visual) in visuals where !liveIDs.contains(id) {
-            visual.root.removeFromParent()
-            visuals.removeValue(forKey: id)
-        }
-        for window in windows {
-            let visual: WindowVisual
-            if let existing = visuals[window.id] {
-                visual = existing
-            } else if let created = try? WindowVisual(window: window, castsShadow: isPrimary) {
-                visuals[window.id] = created
-                root.addChild(created.root)
-                visual = created
-            } else {
-                continue
-            }
-            visual.sync(window: window, lighting: lighting)
-        }
-        reticle.update(point: state.point, normalTowardViewer: state.normal, viewer: state.viewer, pinch: state.pinch)
-    }
-}

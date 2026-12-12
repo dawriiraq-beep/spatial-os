@@ -61,3 +61,15 @@ struct UncheckedBox<T>: @unchecked Sendable {
 extension Comparable {
     func clamped(to range: ClosedRange<Self>) -> Self { min(max(self, range.lowerBound), range.upperBound) }
 }
+
+/// Orientation that makes a panel's +Z axis point from `position` toward `target`, keeping +Y up.
+func faceRotation(from position: SIMD3<Float>, toward target: SIMD3<Float>) -> simd_quatf {
+    let delta = target - position
+    guard simd_length(delta) > 1e-4 else { return simd_quatf(ix: 0, iy: 0, iz: 0, r: 1) }
+    let z = simd_normalize(delta)
+    var x = simd_cross(SIMD3<Float>(0, 1, 0), z)
+    if simd_length(x) < 1e-4 { x = SIMD3<Float>(1, 0, 0) }
+    x = simd_normalize(x)
+    let y = simd_cross(z, x)
+    return simd_quatf(simd_float3x3(columns: (x, y, z)))
+}

@@ -13,11 +13,19 @@ struct RootView: View {
 
             SpatialRenderView(model: model)
                 .ignoresSafeArea()
-                .opacity(model.glassesActive ? 0 : 1)
+                .opacity(model.glassesActive || model.vrActive ? 0.01 : 1)
 
-            if !model.glassesActive {
+            if let controller = model.vr.controller, model.vrActive {
+                VRStereoHost(controller: controller)
+                    .ignoresSafeArea()
+            }
+
+            if !model.glassesActive && !model.vrActive {
                 HUDView()
             }
+
+            TranslationHost(broker: model.assistant.translator)
+                .frame(width: 1, height: 1)
 
             if let target = model.keyboardTarget {
                 VStack {
@@ -115,4 +123,13 @@ struct QRScannerSheet: View {
         }
         .preferredColorScheme(.dark)
     }
+}
+
+/// Hosts the side-by-side stereo renderer (one ARView per eye) full screen.
+struct VRStereoHost: UIViewControllerRepresentable {
+    let controller: ExternalDisplayController
+
+    func makeUIViewController(context: Context) -> ExternalDisplayController { controller }
+
+    func updateUIViewController(_ uiViewController: ExternalDisplayController, context: Context) {}
 }

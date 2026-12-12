@@ -9,7 +9,7 @@ import simd
 ///    (focus, open, snap) positioned exactly at the window in the room.
 @MainActor
 final class SpatialAudioEngine {
-    enum Earcon { case focus, open, snap, close }
+    enum Earcon { case focus, open, snap, close, glassClick }
 
     private let engine = AVAudioEngine()
     private let environment = AVAudioEnvironmentNode()
@@ -40,7 +40,8 @@ final class SpatialAudioEngine {
             .focus: Self.makeTone([(1400, 0.035)], gain: 0.22),
             .open: Self.makeTone([(660, 0.05), (990, 0.08)], gain: 0.28),
             .snap: Self.makeTone([(520, 0.03), (780, 0.05)], gain: 0.26),
-            .close: Self.makeTone([(780, 0.04), (440, 0.07)], gain: 0.24)
+            .close: Self.makeTone([(780, 0.04), (440, 0.07)], gain: 0.24),
+            .glassClick: Self.makeTone([(2600, 0.012), (3900, 0.018), (1900, 0.03)], gain: 0.30)
         ]
     }
 
@@ -103,6 +104,14 @@ final class SpatialAudioEngine {
         node.position = AVAudio3DPoint(x: position.x, y: position.y, z: position.z)
         if !node.isPlaying { node.play() }
         node.scheduleBuffer(buffer, at: nil, options: .interrupts, completionHandler: nil)
+    }
+
+    private let uiEmitter = UUID()
+
+    /// Plays a UI sound (not tied to a window) at a position in the room.
+    func playUI(_ earcon: Earcon, at position: SIMD3<Float>) {
+        register(windowID: uiEmitter)
+        play(earcon, at: position, windowID: uiEmitter)
     }
 
     // MARK: Per-frame update

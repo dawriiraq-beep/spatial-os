@@ -37,15 +37,26 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] `.github/workflows/build-ipa.yml`
 - [x] Final audit (Swift 6 concurrency, imports, plist, project refs, Rust build)
 
-## Verification status (Phase 6 audit)
+## Phase 7 — VR headset mode, 360° worlds, AI co-pilot, Camera Control
+- [x] Side-by-side stereo renderer (`ExternalDisplayController` ×2 ARViews), head tracking, IPD 55–72 mm calibration panel, Metal lens-distortion post-process (`LensDistortion.metal`, `LensDistortionPass`)
+- [x] Camera passthrough per eye + person/hand segmentation overlay (`PassthroughRenderer`)
+- [x] Hands-free gaze dwell click (1.2 s filling reticle arc, glass-click earcon, haptic) on window controls and panel buttons
+- [x] Look-down Control Center (circular glass buttons, clock / battery, notification center) — `PanelCoordinator`, `PanelArtwork`
+- [x] `ImmersiveEnvironmentManager` + `Environments.metal`: IMAX hall (ambient spill from video), night summit + aurora, cosmic nebula + orbiting planets, rainy zen garden with interactive ripples
+- [x] Immersion Dial (HUD knob, control-center ±, Camera Control picker) 0 %→100 %, LiDAR occlusion lifted while immersed, `.personSegmentationWithDepth`
+- [x] `SpatialVisionAssistant`: Arabic speech in (`SFSpeechRecognizer`), voice out (`AVSpeechSynthesizer`), floating answer card, on-device OCR / classification / translation, optional OpenAI & Gemini Vision (Keychain-stored key)
+- [x] `CameraControlBridge`: `AVCaptureEventInteraction` (press = pin, volume = depth nudge) + Camera Control slider (depth) and picker (immersion)
+- [x] `project.yml` / Info.plist: Speech, microphone, camera, landscape-right; frameworks Speech / Translation / NaturalLanguage / Security / ImageIO
+
+## Verification status
 
 | Check | Result |
 |---|---|
 | Rust host `cargo check` (Linux, rustc stable) | pass, 0 warnings in crate |
 | Rust unit tests (protocol, AU splitter) + real FFmpeg/x265 pipeline → AU/keyframe framing | pass |
 | Rust final link on this build box | not possible here (X11 dev libs `libxdo`/`libxcb-shm`/`libxcb-randr` absent); CI `build-host.yml` installs them |
-| All 34 Swift files: `swiftc -parse -swift-version 6` | pass (syntax) |
-| `MirrorProtocol.swift` compiled in Swift 6 mode on Linux + wire-format round-trip vs Rust JSON field names | pass |
+| Phase 1–6 Swift files: `swiftc -parse` + `MirrorProtocol.swift` Swift 6 compile (done once, before the no-Swift-on-Linux rule) | pass |
+| Phase 7 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
 | Swift files importing ARKit / RealityKit / Metal / VideoToolbox / Vision / SwiftUI | **not compiled** (no Xcode/macOS here); first full compile happens in the `build-ipa.yml` job |
 | `project.yml` / workflows YAML parse | pass |
 | Concurrency audit (manual): `@MainActor` isolation for all UI/AR/RealityKit types, `@Sendable` system callbacks, `@unchecked Sendable` only for lock/queue-confined `MirrorClient`, `HEVCDecoder`, `FrameMailbox`, `PixelBufferBox`, `UncheckedBox` | done |

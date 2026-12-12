@@ -34,6 +34,35 @@ enum GlassMaterial {
         return material
     }
 
+    /// Frosted floating panel (VR control center, answer card). `opacity` fades the whole panel.
+    static func makePanel(texture: TextureResource, aspect: Float) throws -> CustomMaterial {
+        var material = try make(texture: texture, aspect: aspect, barMode: true)
+        material.custom.value = panelParameters(glow: 0, opacity: 0, aspect: aspect)
+        return material
+    }
+
+    static func panelParameters(glow: Float, opacity: Float, aspect: Float) -> SIMD4<Float> {
+        SIMD4<Float>(glow, opacity, 0, 100 + aspect)
+    }
+
+    static func makeEnvironment() throws -> CustomMaterial {
+        let shader = CustomMaterial.SurfaceShader(named: "environmentSurface", in: try library())
+        var material = try CustomMaterial(surfaceShader: shader, lightingModel: .lit)
+        material.blending = .transparent(opacity: 1.0)
+        material.faceCulling = .none
+        material.custom.value = SIMD4<Float>(0, 0, 0, 0)
+        return material
+    }
+
+    static func makeRipple() throws -> CustomMaterial {
+        let shader = CustomMaterial.SurfaceShader(named: "rippleSurface", in: try library())
+        var material = try CustomMaterial(surfaceShader: shader, lightingModel: .lit)
+        material.blending = .transparent(opacity: 1.0)
+        material.faceCulling = .none
+        material.custom.value = SIMD4<Float>(0, 0, 99, 0)
+        return material
+    }
+
     static func parameters(focus: Float, ambient: Float, warmth: Float, aspect: Float, barMode: Bool) -> SIMD4<Float> {
         SIMD4<Float>(focus, ambient, warmth, barMode ? -aspect : aspect)
     }
