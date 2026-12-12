@@ -43,7 +43,7 @@ final class SpatialWindowManager {
     @ObservationIgnored private var lastViewer = ViewerPose(transform: matrix_identity_float4x4)
 
     private struct ActivePointer {
-        enum Mode { case dragWindow, content, bar(WindowControl?) }
+        enum Mode { case dragWindow, resizeWindow(startScale: Float, startDistance: Float), content, bar(WindowControl?) }
         var windowID: UUID
         var mode: Mode
         var distance: Float
@@ -274,6 +274,10 @@ final class SpatialWindowManager {
         pinchAmount = 1
         haptics.play(.pinchDown)
         switch hit.region {
+        case .bezel where !w.isCinema && !w.isPinned && Self.isCorner(hit, window: w):
+            let startDistance = max(simd_length(hit.point - w.position), 0.05)
+            active = ActivePointer(windowID: w.id, mode: .resizeWindow(startScale: w.targetScale, startDistance: startDistance),
+                                   distance: hit.distance, grabOffset: .zero, lastU: hit.u, lastV: hit.v)
         case .bezel where !w.isCinema && !w.isPinned:
             active = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
                                    grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v)
@@ -305,9 +309,28 @@ final class SpatialWindowManager {
                 active?.lastV = h.v.clamped(to: 0...1)
                 w.content.pointerMoved(u: active?.lastU ?? h.u, v: active?.lastV ?? h.v)
             }
+        case .resizeWindow(let startScale, let startDistance):
+            // Intersect the ray with the window plane and scale by distance from the window centre.
+            let normal = w.orientation.act(SIMD3<Float>(0, 0, 1))
+            let denom = simd_dot(ray.direction, normal)
+            if abs(denom) > 1e-4 {
+                let t = simd_dot(w.position - ray.origin, normal) / denom
+                if t > 0 {
+                    let p = ray.point(at: t)
+                    let distance = max(simd_length(p - w.position), 0.02)
+                    w.targetScale = (startScale * distance / startDistance).clamped(to: 0.35...3.0)
+                }
+            }
         case .bar:
             break
         }
+    }
+
+    /// Bezel hit near a window corner (within 14 % of the height on both axes).
+    private static func isCorner(_ hit: WindowHit, window: SpatialWindow) -> Bool {
+        let edgeU = min(hit.u, 1 - hit.u) * window.geometry.aspect
+        let edgeV = min(hit.v, 1 - hit.v)
+        return edgeU < 0.14 && edgeV < 0.14
     }
 
     func pointerEnded(ray: Ray?, viewer: ViewerPose, cancelled: Bool = false) {
@@ -322,6 +345,8 @@ final class SpatialWindowManager {
         switch a.mode {
         case .dragWindow:
             snapToGrid(w, viewer: viewer)
+        case .resizeWindow:
+            haptics.play(.snap)
         case .content:
             w.content.pointerEnded(u: a.lastU, v: a.lastV, cancelled: cancelled)
         case .bar(let control):

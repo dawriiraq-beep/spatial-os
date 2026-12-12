@@ -22,7 +22,7 @@ final class AppModel {
     let audio: SpatialAudioEngine
     let ar = ARSessionController()
     let windows: SpatialWindowManager
-    let hands = HandTracker()
+    let hands = HandGestureTracker()
     let mirror = MirrorSession()
     let glasses = GlassesManager.shared
     let primaryBinding = SpatialSceneBinding(isPrimary: true)
@@ -31,12 +31,16 @@ final class AppModel {
     let panels = PanelCoordinator()
     let assistant = SpatialVisionAssistant()
     let cameraControl = CameraControlBridge()
+    let textInput = SpatialTextInputBridge()
+    let appLauncher = DeviceAppLauncher()
 
     // MARK: UI state
     var showQRScanner = false
     var showSettings = false
     var showURLEntry = false
     var keyboardTarget: KeyboardTarget?
+    /// Gaze-dwell fallback while no hand is visible to the back camera.
+    var dwellFallback = true
     var trackpadTarget: TrackpadTarget?
     var toast: String?
     var framesPerSecond = 0
@@ -74,8 +78,10 @@ final class AppModel {
     @ObservationIgnored private var occlusionEnabled = true
     @ObservationIgnored private var preVRHandsEnabled = true
     static let dwellDuration: Float = 1.2
-    @ObservationIgnored private var cachedPanelState: PanelContentState?
-    @ObservationIgnored private var cachedPanelStateTime: CFTimeInterval = 0
+    @ObservationIgnored private var cachedControlCenter: ControlCenterState?
+    @ObservationIgnored private var cachedControlCenterTime: CFTimeInterval = 0
+    @ObservationIgnored private var keyboardHighlight: String?
+    @ObservationIgnored private var twoHandWindowID: UUID?
 
     var handCursor: CGPoint? { hands.cursor }
 
@@ -105,9 +111,33 @@ final class AppModel {
             Task { await self.windows.restoreLayout(viewer: self.currentViewer) }
         }
 
-        hands.onPinchBegan = { [weak self] p in self?.pointerBegan(screenPoint: p) }
+        hands.onPinchBegan = { [weak self] p in
+            guard let self else { return }
+            // Glass click + light haptic on every air pinch.
+            let v = self.currentViewer
+            self.audio.playUI(.glassClick, at: v.position + v.forward * 0.6)
+            self.haptics.play(.pinchDown)
+            self.pointerBegan(screenPoint: p)
+        }
         hands.onPinchMoved = { [weak self] p in self?.pointerMoved(screenPoint: p) }
         hands.onPinchEnded = { [weak self] p in self?.pointerEnded(screenPoint: p, cancelled: false) }
+        hands.onPinchCancelled = { [weak self] p in self?.pointerEnded(screenPoint: p, cancelled: true) }
+        hands.onOpenPalm = { [weak self] in self?.toggleControlCenter() }
+        hands.onTwoHandBegan = { [weak self] in
+            guard let self else { return }
+            self.twoHandWindowID = self.windows.gazeWindowID ?? self.windows.focusedID
+            self.haptics.play(.pinchDown)
+        }
+        hands.onTwoHandScale = { [weak self] factor in
+            guard let self, let id = self.twoHandWindowID else { return }
+            self.windows.scale(id, by: Float(factor.clamped(to: 0.9...1.1)), haptic: false)
+        }
+        hands.onTwoHandEnded = { [weak self] in
+            self?.twoHandWindowID = nil
+            self?.haptics.play(.snap)
+        }
+        textInput.onAssistantSubmit = { [weak self] question in self?.assistant.ask(question) }
+        textInput.onStatus = { [weak self] message in self?.announce(message) }
 
         mirror.onConnected = { [weak self] content in
             guard let self else { return }
@@ -249,6 +279,7 @@ final class AppModel {
         let windowHit = windows.nearestHit(ray)
         let panelWins = panelHit != nil && panelHit!.distance <= (windowHit?.distance ?? .greatestFiniteMagnitude)
         for p in panels.all { p.hoverGlow += (((panelWins && panelHit?.panel === p) ? 1 : 0) - p.hoverGlow) * 0.2 }
+        keyboardHighlight = (panelWins && panelHit?.panel === panels.keyboard) ? panelHit?.button?.id : nil
         let dwell = updateDwell(dt: dt, now: now, panelHit: panelWins ? panelHit : nil, windowHit: windowHit)
 
         windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: ray, lighting: smoothedLighting,
@@ -259,39 +290,57 @@ final class AppModel {
 
     // MARK: Panels, dwell click, VR
 
-    private var panelInteractionEnabled: Bool { vrActive || glassesActive || panels.answer.opacity > 0.3 }
-    private var dwellEnabled: Bool { vrActive }
-
-    private func panelState(now: CFTimeInterval) -> PanelContentState {
-        if let cached = cachedPanelState, now - cachedPanelStateTime < 0.25 { return cached }
-        let state = buildPanelState()
-        cachedPanelState = state
-        cachedPanelStateTime = now
-        return state
+    private var panelInteractionEnabled: Bool {
+        vrActive || glassesActive || panels.all.contains { $0.opacity > 0.3 }
     }
 
-    private func buildPanelState() -> PanelContentState {
-        let formatter = Self.clockFormatter
+    /// Dwell click: always in VR; elsewhere only as the automatic fallback while no hand is visible.
+    private var dwellEnabled: Bool {
+        vrActive || (dwellFallback && hands.isEnabled && !hands.handVisible && !glassesActive)
+    }
+
+    private func panelState(now: CFTimeInterval) -> PanelContentState {
+        let cc: ControlCenterState
+        if let cached = cachedControlCenter, now - cachedControlCenterTime < 0.25 {
+            cc = cached
+        } else {
+            cc = buildControlCenterState()
+            cachedControlCenter = cc
+            cachedControlCenterTime = now
+        }
+        var answer = answerState
+        answer?.speaking = assistant.phase == .speaking
+
+        panels.wantsKeyboard = textInput.isVisible
+        var keyboard: KeyboardArtworkState?
+        if textInput.isVisible {
+            keyboard = KeyboardArtworkState(
+                kind: textInput.kind, shift: textInput.shift, highlight: keyboardHighlight,
+                title: textInput.title, draft: textInput.draft, returnLabel: textInput.returnLabel,
+                listening: textInput.isDictating)
+        }
+        return PanelContentState(
+            controlCenter: cc,
+            calibration: CalibrationState(ipdMillimeters: vr.ipdMillimeters, lensStrength: vr.lensStrength),
+            answer: answer,
+            controlCenterEnabled: vrActive || glassesActive,
+            keyboard: keyboard,
+            launcher: panels.wantsLauncher ? appLauncher.artworkState : nil)
+    }
+
+    private func buildControlCenterState() -> ControlCenterState {
         let level = UIDevice.current.batteryLevel
         let battery = level < 0 ? 100 : Int((level * 100).rounded())
         let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
-        let focused = windows.focusedWindow
-        let cc = ControlCenterState(
-            time: formatter.string(from: Date()),
+        return ControlCenterState(
+            time: Self.clockFormatter.string(from: Date()),
             batteryPercent: battery,
             charging: charging,
             environmentTitle: environments.current?.title ?? "World",
             immersionPercent: Int((environments.immersionTarget * 100).rounded()),
             notifications: notifications.prefix(3).map(\.text),
             listening: assistant.phase == .listening,
-            cinema: focused?.isCinema ?? false)
-        var answer = answerState
-        answer?.speaking = assistant.phase == .speaking
-        return PanelContentState(
-            controlCenter: cc,
-            calibration: CalibrationState(ipdMillimeters: vr.ipdMillimeters, lensStrength: vr.lensStrength),
-            answer: answer,
-            controlCenterEnabled: vrActive || glassesActive)
+            cinema: windows.focusedWindow?.isCinema ?? false)
     }
 
     private static let clockFormatter: DateFormatter = {
@@ -310,7 +359,7 @@ final class AppModel {
         var key: String?
         if let ph = panelHit, let button = ph.button {
             key = "p|\(ph.panel.id)|\(button.id)"
-        } else if panelHit == nil, let wh = windowHit, case .bar(let control?) = wh.region {
+        } else if panelHit == nil, vrActive, let wh = windowHit, case .bar(let control?) = wh.region {
             key = "w|\(wh.windowID.uuidString)|\(control.rawValue)"
         }
         if key != dwellTarget {
@@ -318,25 +367,28 @@ final class AppModel {
             dwellElapsed = 0
         }
         guard key != nil, now >= dwellCooldownUntil else { return 0 }
+        // Keyboard keys fire faster (0.7 s) than other controls (1.2 s).
+        let needed: Float = (key?.hasPrefix("p|keyboard|") ?? false) ? 0.7 : Self.dwellDuration
         dwellElapsed += dt
-        if dwellElapsed >= Self.dwellDuration {
+        if dwellElapsed >= needed {
             dwellElapsed = 0
             dwellCooldownUntil = now + 0.9
             haptics.play(.tap)
             audio.playUI(.glassClick, at: panelHit?.point ?? windowHit?.point ?? currentViewer.position)
             if let ph = panelHit, let button = ph.button {
                 handlePanelButton(panel: ph.panel.id, button: button.id)
-            } else if let wh = windowHit, case .bar(let control?) = wh.region {
+            } else if vrActive, let wh = windowHit, case .bar(let control?) = wh.region {
                 windows.perform(control, on: wh.windowID, viewer: currentViewer)
             }
             return 1
         }
-        return min(dwellElapsed / Self.dwellDuration, 1)
+        return min(dwellElapsed / needed, 1)
     }
 
     func handlePanelButton(panel: String, button: String) {
         switch (panel, button) {
         case ("control-center", "home"): arrange()
+        case ("control-center", "apps"): toggleLauncher()
         case ("control-center", "environment"): environments.cycle()
         case ("control-center", "assistant"): assistant.toggleListening()
         case ("control-center", "cinema"):
@@ -353,6 +405,17 @@ final class AppModel {
         case ("answer", "close"):
             panels.hideAnswer()
             assistant.stopSpeaking()
+        case ("answer", "type"): presentAssistantKeyboard()
+        case ("keyboard", _): textInput.handleKey(button)
+        case ("launcher", "close"): panels.wantsLauncher = false
+        case ("launcher", "page-"): appLauncher.previousPage()
+        case ("launcher", "page+"): appLauncher.nextPage()
+        case ("launcher", "open3d"):
+            if let app = appLauncher.selected { openInGlasses(app) }
+        case ("launcher", "native"):
+            if let app = appLauncher.selected { appLauncher.openNative(app) }
+        case ("launcher", _) where button.hasPrefix("app:"):
+            appLauncher.select(id: String(button.dropFirst(4)))
         case ("answer", "speak"):
             if assistant.phase == .speaking { assistant.stopSpeaking() } else { assistant.speak(assistant.answer) }
         default: break
@@ -436,6 +499,7 @@ final class AppModel {
         if panelInteractionEnabled, let ph = panels.hit(r), let button = ph.button,
            ph.distance <= (windows.nearestHit(r)?.distance ?? .greatestFiniteMagnitude) {
             haptics.play(.tap)
+            audio.playUI(.glassClick, at: ph.point)
             handlePanelButton(panel: ph.panel.id, button: button.id)
             return
         }
@@ -539,28 +603,58 @@ final class AppModel {
 
     // MARK: Keyboard
 
+    /// Opens the curved 3D glass keyboard for the given window (focused window by default).
     func presentKeyboard(for window: SpatialWindow?) {
         guard let window = window ?? windows.focusedWindow else { return }
         if window.content is MirrorWindowContent {
-            keyboardTarget = KeyboardTarget(
-                title: "PC Keyboard",
-                sendText: { [weak self] text in self?.mirror.sendText(text) },
-                sendKey: { [weak self] code, mods in self?.mirror.sendKey(code, modifiers: mods) })
+            textInput.present(.pc(mirror), title: "PC")
         } else if let web = window.content as? WebWindowContent {
-            keyboardTarget = KeyboardTarget(
-                title: web.title,
-                sendText: { [weak web] text in web?.insertText(text) },
-                sendKey: { [weak web] code, mods in
-                    guard mods.isEmpty || mods == ["shift"] else { return }
-                    switch code {
-                    case "enter": web?.pressKey("Enter")
-                    case "backspace": web?.pressKey("Backspace")
-                    case "tab": web?.pressKey("Tab")
-                    case "escape": web?.pressKey("Escape")
-                    case "space": web?.insertText(" ")
-                    default: if code.count == 1 { web?.insertText(mods.isEmpty ? code : code.uppercased()) }
-                    }
-                })
+            textInput.present(.webPage(web), title: web.title)
+        }
+    }
+
+    /// Keyboard that collects a URL / search query for the focused browser window.
+    func presentAddressKeyboard() {
+        guard let web = focusedWebContent else { return }
+        textInput.present(.webAddress(web), title: "Address")
+    }
+
+    /// Keyboard for typing a question to the Vision Co-Pilot.
+    func presentAssistantKeyboard() {
+        textInput.present(.assistant, title: "Ask Co-Pilot")
+    }
+
+    // MARK: Device apps & gestures
+
+    func toggleLauncher() {
+        panels.wantsLauncher.toggle()
+        if panels.wantsLauncher { appLauncher.refresh() }
+        haptics.play(.snap)
+    }
+
+    func toggleControlCenter() {
+        panels.controlCenterPinned.toggle()
+        haptics.play(.snap)
+        audio.playUI(.glassClick, at: currentViewer.position + currentViewer.forward * 0.6)
+    }
+
+    /// Opens an installed app's web version as a floating glass window inside the current scene.
+    func openInGlasses(_ app: DeviceApp) {
+        do {
+            if let service = app.service {
+                try windows.openWeb(service, viewer: currentViewer)
+            } else if let web = app.webURL, let url = URL(string: web) {
+                try windows.openWeb(.browser, url: url, viewer: currentViewer)
+            } else {
+                announce("\(app.name) has no web version — opening the native app instead")
+                appLauncher.openNative(app)
+                return
+            }
+            panels.wantsLauncher = false
+            announce("\(app.name) opened as a 3D window")
+        } catch {
+            haptics.play(.error)
+            announce("Could not open \(app.name): \(error.localizedDescription)")
         }
     }
 

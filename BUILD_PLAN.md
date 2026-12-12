@@ -48,6 +48,13 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] `CameraControlBridge`: `AVCaptureEventInteraction` (press = pin, volume = depth nudge) + Camera Control slider (depth) and picker (immersion)
 - [x] `project.yml` / Info.plist: Speech, microphone, camera, landscape-right; frameworks Speech / Translation / NaturalLanguage / Security / ImageIO
 
+## Phase 8 — Hand gestures, 3D glass keyboard, device app launcher
+- [x] `HandGestureTracker` (Vision, private serial queue, 25 Hz, Sendable `HandFrame` → `@MainActor`): pinch click (<0.045, glass click + haptic), pinch & drag (move window / corner resize), open palm 0.8 s → control center, two-hand pinch scale; gaze dwell fallback when no hand is visible
+- [x] `SpatialGlassKeyboard`: curved 3D glass panel drawn into every scene binding (both eyes), English / Arabic / symbols, space, delete, return/search, dictation; pinch, touch or 0.7 s gaze dwell with key highlight
+- [x] `SpatialTextInputBridge` → browser address, focused web page, PC mirror, Vision Co-Pilot question field
+- [x] `DeviceAppLauncher`: 40 `LSApplicationQueriesSchemes`, `canOpenURL` scan, circular glass app grid panel, "Open in glasses (3D window)" and "Open native app"
+- [x] `project.yml`: `LSApplicationQueriesSchemes` (40), verified YAML
+
 ## Verification status
 
 | Check | Result |
@@ -56,7 +63,7 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 | Rust unit tests (protocol, AU splitter) + real FFmpeg/x265 pipeline → AU/keyframe framing | pass |
 | Rust final link on this build box | not possible here (X11 dev libs `libxdo`/`libxcb-shm`/`libxcb-randr` absent); CI `build-host.yml` installs them |
 | Phase 1–6 Swift files: `swiftc -parse` + `MirrorProtocol.swift` Swift 6 compile (done once, before the no-Swift-on-Linux rule) | pass |
-| Phase 7 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
+| Phase 7–8 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
 | Swift files importing ARKit / RealityKit / Metal / VideoToolbox / Vision / SwiftUI | **not compiled** (no Xcode/macOS here); first full compile happens in the `build-ipa.yml` job |
 | `project.yml` / workflows YAML parse | pass |
 | Concurrency audit (manual): `@MainActor` isolation for all UI/AR/RealityKit types, `@Sendable` system callbacks, `@unchecked Sendable` only for lock/queue-confined `MirrorClient`, `HEVCDecoder`, `FrameMailbox`, `PixelBufferBox`, `UncheckedBox` | done |

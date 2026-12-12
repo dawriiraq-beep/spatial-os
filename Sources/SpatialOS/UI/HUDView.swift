@@ -102,7 +102,7 @@ private struct FocusedWindowBar: View {
                 }
                 button("keyboard", "Keyboard") { model.presentKeyboard(for: window) }
                 if window.content is WebWindowContent {
-                    button("link", "Address") { model.showURLEntry = true }
+                    button("link", "Address") { model.presentAddressKeyboard() }
                 }
                 button("xmark", "Close") { model.windows.close(window.id) }
             }
@@ -130,6 +130,7 @@ private struct DockView: View {
                 }
                 DockButton(symbol: "display", title: "PC Mirror") { model.beginPCMirror() }
                 DockButton(symbol: "visionpro", title: "VR Mode") { model.enterVR() }
+                DockButton(symbol: "circle.grid.3x3.fill", title: "Apps") { model.toggleLauncher() }
                 Menu {
                     ForEach(ImmersiveEnvironment.allCases) { env in
                         Button { model.environments.select(env) } label: { Label(env.title, systemImage: env.symbol) }
@@ -140,6 +141,7 @@ private struct DockView: View {
                 }
                 DockButton(symbol: model.assistant.phase == .listening ? "waveform.circle.fill" : "mic.fill",
                            title: "Assistant") { model.assistant.toggleListening() }
+                DockButton(symbol: "text.bubble", title: "Ask AI") { model.presentAssistantKeyboard() }
                 Divider().frame(height: 34)
                 DockButton(symbol: "circle.grid.3x3.fill", title: "Arrange") { model.arrange() }
                 DockButton(symbol: "square.and.arrow.down", title: "Save Room") { model.saveRoom() }

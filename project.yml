@@ -96,6 +96,47 @@ targets:
         CADisableMinimumFrameDurationOnPhone: true
         UIBackgroundModes:
           - audio
+        LSApplicationQueriesSchemes:
+          - whatsapp
+          - tg
+          - instagram
+          - youtube
+          - twitter
+          - snssdk1233
+          - snapchat
+          - maps
+          - googlechrome
+          - spotify
+          - itms-apps
+          - mobilenotes
+          - photos-redirect
+          - shortcuts
+          - App-Prefs
+          - fb
+          - fb-messenger
+          - linkedin
+          - reddit
+          - discord
+          - nflx
+          - comgooglemaps
+          - waze
+          - uber
+          - slack
+          - zoomus
+          - msteams
+          - skype
+          - sms
+          - facetime
+          - music
+          - podcasts
+          - x-apple-reminderapp
+          - calshow
+          - googlegmail
+          - ms-outlook
+          - pinterest
+          - twitch
+          - shazam
+          - tel
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: true
         NSCameraUsageDescription: "SpatialOS uses the camera for augmented-reality tracking, VR passthrough, hand gestures, the Vision Co-Pilot and scanning the PC pairing QR code."

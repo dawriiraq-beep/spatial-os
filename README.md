@@ -53,6 +53,17 @@ Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` /
 * **Camera Control / volume**: swipe Camera Control for Window Depth and Immersion; full press pins the window;
   volume up / down pushes / pulls the selected window.
 
+## Hand gestures, glass keyboard & apps (Phase 8)
+
+* **Air gestures** (back camera, 25 Hz): pinch = click (glass click + haptic); pinch + move = drag a window, or
+  resize it by dragging a corner; open palm for 0.8 s = toggle the control center; pinch with both hands and move
+  them apart / together = scale the window. With no hand in view, gaze dwell (1.2 s) takes over for panels.
+* **3D glass keyboard**: curved panel in the scene (visible in both VR eyes). English / عربي / 123, space, delete,
+  return / search, dictation. Press by pinch, touch or 0.7 s gaze. Feeds the browser address bar, web pages,
+  the PC and the Vision Co-Pilot.
+* **Apps**: Control Center or dock → Apps. Shows installed apps (40 known schemes). Pick one, then
+  *Open in glasses · 3D Window* (web version in a floating window, works inside the 360° worlds) or *Open native app*.
+
 ## Controls
 
 * **Look** at a window (front-camera eye gaze) → frame glows, haptic tick, audio rises; others duck.

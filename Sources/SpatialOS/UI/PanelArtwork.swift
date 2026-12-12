@@ -19,14 +19,15 @@ enum ControlCenterLayout {
     static let canvas = CGSize(width: 780, height: 500)
     static let items: [(id: String, symbol: String, label: String)] = [
         ("home", "square.grid.3x3.fill", "Arrange"),
+        ("apps", "circle.grid.3x3.fill", "Apps"),
         ("environment", "globe.europe.africa.fill", "World"),
         ("assistant", "mic.fill", "Assistant"),
         ("cinema", "rectangle.curved.inset.filled", "Cinema"),
         ("dimmer", "circle.lefthalf.filled", "Less"),
         ("brighter", "circle.fill", "More")
     ]
-    static let columnWidth: CGFloat = 120
-    static let left: CGFloat = 30
+    static let columnWidth: CGFloat = 104
+    static let left: CGFloat = 26
     static let rowTop: CGFloat = 100
     static let rowHeight: CGFloat = 150
 
@@ -187,7 +188,8 @@ enum AnswerCardLayout {
     static let canvas = CGSize(width: 800, height: 500)
     static func buttons() -> [PanelButton] {
         [PanelButton(id: "close", rect: CGRect(x: 720 / canvas.width, y: 0, width: 80 / canvas.width, height: 84 / canvas.height)),
-         PanelButton(id: "speak", rect: CGRect(x: 636 / canvas.width, y: 0, width: 84 / canvas.width, height: 84 / canvas.height))]
+         PanelButton(id: "speak", rect: CGRect(x: 636 / canvas.width, y: 0, width: 84 / canvas.width, height: 84 / canvas.height)),
+         PanelButton(id: "type", rect: CGRect(x: 552 / canvas.width, y: 0, width: 84 / canvas.width, height: 84 / canvas.height))]
     }
 }
 
@@ -203,6 +205,10 @@ struct AnswerCardArtwork: View {
                     .font(.system(size: 28, weight: .semibold, design: .rounded))
                 Text(state.cloud ? "☁︎" : "⌁ on-device").font(.system(size: 20)).opacity(0.6)
                 Spacer()
+                Image(systemName: "keyboard")
+                    .font(.system(size: 28))
+                    .frame(width: 60, height: 60)
+                    .background(Circle().fill(Color.white.opacity(0.2)))
                 Image(systemName: state.speaking ? "speaker.slash.fill" : "speaker.wave.2.fill")
                     .font(.system(size: 28))
                     .frame(width: 60, height: 60)

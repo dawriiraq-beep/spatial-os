@@ -17,6 +17,7 @@ struct SettingsView: View {
                 Section("Interaction") {
                     Toggle("Eye gaze focus (front camera)", isOn: $model.gazeEnabled)
                     Toggle("Air hand tracking", isOn: $hands.isEnabled)
+                    Toggle("Gaze dwell fallback when no hand is visible", isOn: $model.dwellFallback)
                     Toggle("Auto-arrange new windows", isOn: $windows.autoArrange)
                     Toggle("Show LiDAR scene mesh", isOn: $model.showSceneMesh)
                 }

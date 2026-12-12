@@ -13,6 +13,10 @@ struct PanelButton: Sendable, Hashable {
 final class SpatialPanel {
     let id: String
     let size: SIMD2<Float>
+    /// Flat, or a cylinder section wrapped around the viewer (curved glass keyboard).
+    let geometry: WindowGeometry
+    /// Minimum seconds between artwork re-renders (keyboards need quick hover feedback).
+    var minRenderInterval: CFTimeInterval = 0.2
     var position = SIMD3<Float>.zero
     var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     /// 0…1 fade; panels below 0.3 are not interactive.
@@ -22,9 +26,14 @@ final class SpatialPanel {
     private(set) var buttons: [PanelButton] = []
     private(set) var revision = 0
 
-    init(id: String, size: SIMD2<Float>) {
+    init(id: String, size: SIMD2<Float>, curvedRadius: Float? = nil) {
         self.id = id
         self.size = size
+        if let r = curvedRadius {
+            geometry = .curved(width: size.x, height: size.y, radius: r)
+        } else {
+            geometry = .flat(width: size.x, height: size.y)
+        }
     }
 
     func setArtwork(_ resource: TextureResource, buttons: [PanelButton]) {
@@ -40,7 +49,7 @@ final class SpatialPanel {
         let inv = simd_inverse(orientation)
         let o = inv.act(ray.origin - position)
         let d = inv.act(ray.direction)
-        guard let h = WindowGeometry.intersectPlane(origin: o, direction: d, width: size.x, height: size.y) else { return nil }
+        guard let h = geometry.intersect(origin: o, direction: d) else { return nil }
         return (h.t, h.u, h.v)
     }
 
@@ -63,7 +72,7 @@ final class PanelVisual {
         let placeholder = try LiveTexture(width: 16, height: 16)
         material = try GlassMaterial.makePanel(texture: placeholder.resource, aspect: panel.aspect)
         surface.model = ModelComponent(
-            mesh: try WindowGeometry.flat(width: panel.size.x, height: panel.size.y).makeMesh(),
+            mesh: try panel.geometry.makeMesh(),
             materials: [material])
         surface.components.set(ModelSortGroupComponent(group: sortGroup, order: 20))
         root.addChild(surface)

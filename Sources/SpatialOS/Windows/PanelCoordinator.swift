@@ -16,6 +16,8 @@ struct PanelContentState {
     var calibration: CalibrationState
     var answer: AnswerCardState?
     var controlCenterEnabled: Bool
+    var keyboard: KeyboardArtworkState?
+    var launcher: LauncherArtworkState?
 }
 
 /// Look-down control center, IPD calibration bar and assistant answer card.
@@ -25,7 +27,20 @@ final class PanelCoordinator {
     let calibration = SpatialPanel(id: "calibration", size: SIMD2<Float>(0.9, 0.28))
     let answer = SpatialPanel(id: "answer", size: SIMD2<Float>(0.8, 0.5))
 
-    var all: [SpatialPanel] { [controlCenter, calibration, answer] }
+    let keyboard = SpatialPanel(id: "keyboard", size: GlassKeyboardLayout.panelSize,
+                                curvedRadius: GlassKeyboardLayout.curvatureRadius)
+    let launcher = SpatialPanel(id: "launcher", size: LauncherLayout.panelSize)
+
+    var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, launcher] }
+
+    /// Set by the app: panels the user asked for explicitly (not look-down / timers).
+    var wantsKeyboard = false
+    var wantsLauncher = false
+    var controlCenterPinned = false
+
+    init() {
+        keyboard.minRenderInterval = 0.06
+    }
 
     /// Calibration bar stays visible until this time (or until "Done").
     var calibrationUntil: CFTimeInterval = 0
@@ -46,8 +61,16 @@ final class PanelCoordinator {
 
         // Control center: appears when the user looks down (pitch below ~30°), with hysteresis.
         let looksDown = state.controlCenterEnabled && (forward.y < (controlCenter.opacity > 0.05 ? -0.30 : -0.50))
-        place(controlCenter, visible: looksDown, fade: fade, viewer: viewer) {
-            viewer.position + forward * 0.9
+        place(controlCenter, visible: looksDown || controlCenterPinned, fade: fade, viewer: viewer) {
+            (controlCenterPinned && !looksDown)
+                ? viewer.position + viewer.horizontalForward * 0.85 + SIMD3<Float>(0, -0.08, 0)
+                : viewer.position + forward * 0.9
+        }
+        place(keyboard, visible: wantsKeyboard && state.keyboard != nil, fade: fade, viewer: viewer) {
+            viewer.position + viewer.horizontalForward * 1.0 + SIMD3<Float>(0, -0.40, 0)
+        }
+        place(launcher, visible: wantsLauncher && state.launcher != nil, fade: fade, viewer: viewer) {
+            viewer.position + viewer.horizontalForward * 1.25 + SIMD3<Float>(0, -0.02, 0)
         }
         place(calibration, visible: now < calibrationUntil, fade: fade, viewer: viewer) {
             viewer.position + viewer.horizontalForward * 1.05 + SIMD3<Float>(0, -0.10, 0)
@@ -57,7 +80,7 @@ final class PanelCoordinator {
         }
 
         // Artwork (re-rendered only when its content changes, at most 5×/s).
-        if controlCenter.opacity > 0.02 || looksDown {
+        if controlCenter.opacity > 0.02 || looksDown || controlCenterPinned {
             refresh(controlCenter, key: "\(state.controlCenter)", now: now) {
                 PanelRenderer.texture(ControlCenterArtwork(state: state.controlCenter)).map {
                     ($0, ControlCenterLayout.buttons())
@@ -71,9 +94,25 @@ final class PanelCoordinator {
                 }
             }
         }
+        placeArtworkExtras(now: now, state: state)
         if let a = state.answer, answer.opacity > 0.02 || now < answerUntil {
             refresh(answer, key: "\(a)", now: now) {
                 PanelRenderer.texture(AnswerCardArtwork(state: a)).map { ($0, AnswerCardLayout.buttons()) }
+            }
+        }
+    }
+
+    private func placeArtworkExtras(now: CFTimeInterval, state: PanelContentState) {
+        if let k = state.keyboard, keyboard.opacity > 0.02 || wantsKeyboard {
+            refresh(keyboard, key: "\(k)", now: now) {
+                PanelRenderer.texture(GlassKeyboardArtwork(state: k)).map {
+                    ($0, GlassKeyboardLayout.buttons(kind: k.kind, shift: k.shift, returnLabel: k.returnLabel))
+                }
+            }
+        }
+        if let l = state.launcher, launcher.opacity > 0.02 || wantsLauncher {
+            refresh(launcher, key: "\(l)", now: now) {
+                PanelRenderer.texture(LauncherArtwork(state: l)).map { ($0, l.buttons) }
             }
         }
     }
@@ -93,7 +132,7 @@ final class PanelCoordinator {
     private func refresh(_ panel: SpatialPanel, key makeKey: @autoclosure () -> String, now: CFTimeInterval,
                          render: () -> (TextureResource, [PanelButton])?) {
         // Throttle first so the key string is not rebuilt every display frame.
-        if let last = lastRender[panel.id], now - last < 0.2, panel.resource != nil { return }
+        if let last = lastRender[panel.id], now - last < panel.minRenderInterval, panel.resource != nil { return }
         let key = makeKey()
         guard lastKey[panel.id] != key else {
             lastRender[panel.id] = now
