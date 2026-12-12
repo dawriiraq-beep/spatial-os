@@ -71,7 +71,8 @@ Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` /
   its own clock and `TextureUploadWorker` uploads frames in the background — the 120 Hz touch / render loop never waits.
 * **Dock**: one floating glass capsule (≤ 340 pt) — Apps · Worlds · VR · Assistant · Keyboard · More.
 * **VR**: tap **Exit VR** (top of either eye) or tap with two fingers anywhere to leave; inside the headset look
-  down 25° for the mini dock (dwell 1.2 s on an icon, or press a volume button), 40° for the control center.
+  down 25° for the mini dock (dwell 1.2 s on an icon — volume buttons may also click when the system still delivers them
+  with the camera off), 40° for the control center.
   The camera and LiDAR are off in VR (gyroscope head tracking, a 360° world as backdrop) to keep the phone cool.
 * **Keyboard**: appears only when you tap a text field in a page or press a keyboard button; it docks under the
   window, tilted toward you, and closes with its ✕.

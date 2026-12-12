@@ -26,7 +26,8 @@ struct KeyboardPlacement {
     static func below(_ window: SpatialWindow) -> KeyboardPlacement {
         let s = window.scale
         let chromeBottom = (window.geometry.height / 2 + ControlBarLayout.gap + ControlBarLayout.height) * s
-        let top = SIMD3<Float>(0, -chromeBottom - 0.12, 0.07)
+        // The gap grows with enlarged windows so the panel never covers the (scaled) grab-pill hit box.
+        let top = SIMD3<Float>(0, -chromeBottom - 0.12 * max(s, 1), 0.07)
         let half = GlassKeyboardLayout.panelSize.y / 2
         let angle = GlassKeyboardLayout.tiltDegrees * .pi / 180
         // In window space the tilted panel's top edge is half · (0, cos θ, −sin θ) away from its centre.

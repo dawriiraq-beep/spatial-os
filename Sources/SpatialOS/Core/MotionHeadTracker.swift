@@ -14,7 +14,11 @@ final class MotionHeadTracker {
     private static let cameraToDevice = simd_quatf(angle: -Float.pi / 2, axis: SIMD3<Float>(0, 0, 1))
 
     private let manager = CMMotionManager()
+    /// Raw attitude at start (converted with `toDeviceToWorld` at use time).
     private var baseMotion: simd_quatf?
+    /// Attitude convention, verified against gravity (which is unambiguously in the device frame):
+    /// true = quaternion maps device → world, false = world → device, nil = not yet decided (assume true).
+    private var attitudeIsDeviceToWorld: Bool?
     private var baseAR = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private var position = SIMD3<Float>.zero
     private(set) var isRunning = false
@@ -35,8 +39,10 @@ final class MotionHeadTracker {
         let reference: CMAttitudeReferenceFrame = frames.contains(.xArbitraryCorrectedZVertical)
             ? .xArbitraryCorrectedZVertical : .xArbitraryZVertical
         manager.startDeviceMotionUpdates(using: reference, to: .main) { @Sendable [weak self] motion, _ in
-            guard let q = motion?.attitude.quaternion else { return }
-            Task { @MainActor in self?.update(q) }
+            guard let motion else { return }
+            let q = motion.attitude.quaternion
+            let gx = motion.gravity.x, gy = motion.gravity.y, gz = motion.gravity.z
+            Task { @MainActor in self?.update(q, gravity: SIMD3<Float>(Float(gx), Float(gy), Float(gz))) }
         }
     }
 
@@ -46,15 +52,38 @@ final class MotionHeadTracker {
         isRunning = false
     }
 
-    private func update(_ q: CMQuaternion) {
+    private func update(_ q: CMQuaternion, gravity: SIMD3<Float>) {
         guard isRunning else { return }
-        let current = simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
-        let base = baseMotion ?? current
-        baseMotion = base
+        let raw = simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
+        latchConvention(raw: raw, gravity: gravity)
+        let rawBase = baseMotion ?? raw
+        baseMotion = rawBase
+        let current = toDeviceToWorld(raw)
+        let base = toDeviceToWorld(rawBase)
         // Device-frame rotation since start, conjugated into the camera frame, applied to the start pose.
         let deltaDevice = base.inverse * current
         let deltaCamera = Self.cameraToDevice.inverse * deltaDevice * Self.cameraToDevice
         let orientation = simd_normalize(baseAR * deltaCamera)
         pose = simd_float4x4(translation: position, rotation: orientation)
+    }
+
+    private func toDeviceToWorld(_ raw: simd_quatf) -> simd_quatf {
+        (attitudeIsDeviceToWorld ?? true) ? raw : raw.inverse
+    }
+
+    /// World "down" (−Z in CoreMotion's reference frame) expressed in the device frame must equal the measured
+    /// gravity direction. Whichever reading of the quaternion reproduces it is the right one; decided once the
+    /// two readings disagree clearly (near-degenerate poses never decide it).
+    private func latchConvention(raw: simd_quatf, gravity: SIMD3<Float>) {
+        guard attitudeIsDeviceToWorld == nil, simd_length(gravity) > 0.5 else { return }
+        let g = simd_normalize(gravity)
+        let down = SIMD3<Float>(0, 0, -1)
+        let asDeviceToWorld = simd_dot(raw.inverse.act(down), g)
+        let asWorldToDevice = simd_dot(raw.act(down), g)
+        if asDeviceToWorld - asWorldToDevice > 0.5 {
+            attitudeIsDeviceToWorld = true
+        } else if asWorldToDevice - asDeviceToWorld > 0.5 {
+            attitudeIsDeviceToWorld = false
+        }
     }
 }
