@@ -88,6 +88,13 @@ final class AppModel {
     /// Gaze dwell needed to click a control (keyboard keys are faster, see `updateDwell`).
     static let dwellDuration: Float = 1.2
     @ObservationIgnored private let motionHead = MotionHeadTracker()
+    /// Head pose while ARKit runs, computed once per tick: ARKit's pose, or — while tracking is limited /
+    /// relocalizing — the gyro continuing from the last good ARKit pose (see `updateARViewer`).
+    @ObservationIgnored private var arViewerTransform: simd_float4x4?
+    @ObservationIgnored private var gyroFallbackActive = false
+    /// Blend from the gyro pose back onto ARKit's when tracking recovers (no jump): start pose and progress 0…1.
+    @ObservationIgnored private var recoverFrom: simd_float4x4?
+    @ObservationIgnored private var recoverProgress: Float = 1
     @ObservationIgnored private let thermal = ThermalGovernor.shared
     /// ARKit (camera + LiDAR) is switched off: inside the VR headset, or in a fully immersive world.
     /// The head pose then comes from the gyroscope.
@@ -310,6 +317,7 @@ final class AppModel {
         glasses.startMonitoring()
         ar.enableFaceGaze = gazeEnabled
         UIDevice.current.isBatteryMonitoringEnabled = true
+        motionHead.start()                   // 60 Hz gyro, always on: AR tracking-loss fallback, VR, 360° worlds
         // Launch state: the live camera feed only — 0 % immersion, no 360° world, no grey backdrop.
         environments.resetToPassthrough()
         // The camera starts synchronously, before anything else is loaded (the saved room map follows in the
@@ -362,6 +370,7 @@ final class AppModel {
     func scenePhaseChanged(_ phase: ScenePhase) {
         switch phase {
         case .background:
+            motionHead.stop()
             Task {
                 await ar.saveWorldMap()
                 await windows.saveLayout()
@@ -369,6 +378,8 @@ final class AppModel {
         case .active:
             audio.start()
             guard started else { return }
+            // Continue the head from where it was (the anchor is re-latched on the first stable sample).
+            if arSuspended { motionHead.start(from: motionHead.pose) } else { motionHead.start() }
             if cameraAccessDenied || ar.cameraDenied {
                 // The user may have just allowed the camera in Settings.
                 if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { startCameraWhenAuthorized() }
@@ -385,7 +396,55 @@ final class AppModel {
     var currentViewer: ViewerPose {
         if glassesActive { return glassesViewer }
         if arSuspended { return ViewerPose(transform: motionHead.pose) }
-        return ViewerPose(transform: ar.cameraTransform)
+        return ViewerPose(transform: arViewerTransform ?? ar.cameraTransform)
+    }
+
+    /// Interface orientation of the phone's own view (portrait, or landscape-right inside a headset).
+    private var interfaceOrientation: UIInterfaceOrientation {
+        arView?.window?.windowScene?.interfaceOrientation ?? .portrait
+    }
+
+    /// ARKit-mode head pose. Tracking normal → ARKit's pose, and the gyro anchor follows it every tick. Tracking
+    /// `.limited` / `.relocalizing` → the gyro (60 Hz, SLERP-smoothed) keeps turning the head from the last good
+    /// pose, so looking around never freezes in dim light. When tracking recovers, the pose glides back onto
+    /// ARKit's over 0.3 s instead of jumping.
+    private func updateARViewer(dt: Float) {
+        guard !arSuspended, !glassesActive else {
+            arViewerTransform = nil
+            gyroFallbackActive = false
+            recoverFrom = nil
+            return
+        }
+        let arPose = ar.cameraTransform
+        if ar.hasHadNormalTracking, !ar.trackingNormal, motionHead.isTracking {
+            gyroFallbackActive = true
+            recoverFrom = nil
+            arViewerTransform = motionHead.pose
+            return
+        }
+        if gyroFallbackActive {
+            gyroFallbackActive = false
+            recoverFrom = arViewerTransform
+            recoverProgress = 0
+        }
+        motionHead.rebase(to: arPose)
+        if let from = recoverFrom, recoverProgress < 1 {
+            recoverProgress = min(recoverProgress + dt / 0.3, 1)
+            let t = recoverProgress * recoverProgress * (3 - 2 * recoverProgress)
+            let rotation = simd_slerp(simd_quatf(from), simd_quatf(arPose), t)
+            let position = simd_mix(from.translation, arPose.translation, SIMD3<Float>(repeating: t))
+            arViewerTransform = simd_float4x4(translation: position, rotation: simd_normalize(rotation))
+            if recoverProgress >= 1 { recoverFrom = nil }
+        } else {
+            arViewerTransform = arPose
+        }
+    }
+
+    /// Re-centres the gyro head in front of the user (VR / fully immersive worlds).
+    func recenterHead() {
+        guard arSuspended else { return }
+        motionHead.recenter()
+        haptics.play(.snap)
     }
 
     // MARK: Anchors, tracking freeze, power
@@ -425,14 +484,15 @@ final class AppModel {
             && (arSuspended || environments.immersion >= 0.97)
         let wantSuspended = !glassesActive && (vrActive || fullWorld)
         if wantSuspended && !arSuspended {
+            // Continue from the head pose in use right now (ARKit's, or the gyro's during a tracking loss).
+            let from = currentViewer.transform
             arSuspended = true
-            motionHead.start(from: ar.cameraTransform)
+            motionHead.start(from: from)
             ar.pause()
             hands.reset()
             setPrimaryViewGyroscopic(true)
         } else if !wantSuspended && arSuspended {
             arSuspended = false
-            motionHead.stop()
             setPrimaryViewGyroscopic(false)
             if !glassesActive && !showQRScanner { ar.start(restoringSavedMap: false) }
         }
@@ -459,7 +519,7 @@ final class AppModel {
     private func setPrimaryViewGyroscopic(_ enabled: Bool) {
         guard let view = arView else { return }
         if enabled {
-            primaryCamera.transform = Transform(matrix: motionHead.pose)
+            primaryCamera.transform = Transform(matrix: motionHead.renderTransform(for: interfaceOrientation))
             primaryCameraAnchor.isEnabled = true
             view.cameraMode = .nonAR
             view.environment.background = .color(.black)
@@ -509,8 +569,10 @@ final class AppModel {
            ar.restartIfStalled(now: ProcessInfo.processInfo.systemUptime) {
             setPrimaryViewGyroscopic(false)
         }
+        updateARViewer(dt: dt)
         let viewer = currentViewer
-        if arSuspended { primaryCamera.transform = Transform(matrix: viewer.transform) }
+        // The pose is in ARKit's (landscape sensor) camera frame; the render camera is turned to the screen.
+        if arSuspended { primaryCamera.transform = Transform(matrix: motionHead.renderTransform(for: interfaceOrientation)) }
         let target = RoomLighting(intensityLumens: ar.ambientIntensity, kelvin: ar.colorTemperature)
         let k = smoothingFactor(rate: 2, dt: dt)
         smoothedLighting = RoomLighting(ambient: lerp(smoothedLighting.ambient, target.ambient, k),
@@ -689,7 +751,9 @@ final class AppModel {
         case ("calibration", "ipd+"): vr.ipdMillimeters += 1
         case ("calibration", "lens-"): vr.lensStrength -= 2
         case ("calibration", "lens+"): vr.lensStrength += 2
-        case ("calibration", "done"): panels.hideCalibration()
+        case ("calibration", "done"):
+            panels.hideCalibration()
+            recenterHead()
         case ("answer", "close"):
             panels.hideAnswer()
             assistant.stopSpeaking()
