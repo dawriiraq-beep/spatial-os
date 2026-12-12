@@ -1,0 +1,28 @@
+[package]
+name = "spatialos-host"
+version = "1.0.0"
+edition = "2021"
+description = "SpatialOS PC host: captures the screen, encodes H.265 and streams it to the SpatialOS iPhone app."
+license = "MIT"
+
+[[bin]]
+name = "spatialos-host"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+arboard = "3"
+clap = { version = "4", features = ["derive"] }
+enigo = "0.2"
+local-ip-address = "0.6"
+qrcode = { version = "0.14", default-features = false }
+rand = "0.8"
+scrap = "0.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,0 +1,8 @@
+.DS_Store
+build/
+DerivedData/
+*.xcodeproj
+*.ipa
+Payload/
+pc-host/target/
+Config/Info.plist

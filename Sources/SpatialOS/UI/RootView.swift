@@ -1,0 +1,118 @@
+import SwiftUI
+
+struct RootView: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        @Bindable var model = model
+        ZStack {
+            // Web pages render here (hidden underneath) and are sampled into RealityKit textures.
+            WebHostView()
+                .frame(width: 400, height: 800)
+                .allowsHitTesting(false)
+
+            SpatialRenderView(model: model)
+                .ignoresSafeArea()
+                .opacity(model.glassesActive ? 0 : 1)
+
+            if !model.glassesActive {
+                HUDView()
+            }
+
+            if let target = model.keyboardTarget {
+                VStack {
+                    Spacer()
+                    VirtualKeyboardView(target: target) { model.keyboardTarget = nil }
+                        .padding(.bottom, 8)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if model.trackpadTarget != nil {
+                TrackpadScreen()
+                    .transition(.opacity)
+            }
+
+            if let toast = model.toast {
+                VStack {
+                    Text(toast)
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 16).padding(.vertical, 10)
+                        .glassPanel(cornerRadius: 18)
+                        .padding(.top, 70)
+                    Spacer()
+                }
+                .transition(.move(edge: .top).combined(with: .opacity))
+                .allowsHitTesting(false)
+            }
+        }
+        .background(Color.black)
+        .animation(.smooth(duration: 0.25), value: model.keyboardTarget != nil)
+        .animation(.smooth(duration: 0.25), value: model.toast)
+        .animation(.smooth(duration: 0.25), value: model.trackpadTarget)
+        .fullScreenCover(isPresented: $model.showQRScanner) {
+            QRScannerSheet()
+        }
+        .sheet(isPresented: $model.showSettings) {
+            SettingsView()
+                .presentationDetents([.medium, .large])
+        }
+    }
+}
+
+extension View {
+    /// Frosted-glass card used by all HUD chrome.
+    func glassPanel(cornerRadius: CGFloat = 22) -> some View {
+        self
+            .foregroundStyle(.white)
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(LinearGradient(colors: [.white.opacity(0.55), .white.opacity(0.08)],
+                                           startPoint: .topLeading, endPoint: .bottomTrailing), lineWidth: 1))
+            .shadow(color: .black.opacity(0.25), radius: 14, y: 6)
+    }
+}
+
+struct QRScannerSheet: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        ZStack {
+            QRScannerView(
+                onCode: { model.finishScanning(code: $0) },
+                onFailure: { message in
+                    model.finishScanning(code: nil)
+                    model.announce(message)
+                })
+            .ignoresSafeArea()
+
+            VStack {
+                HStack {
+                    Spacer()
+                    Button {
+                        model.finishScanning(code: nil)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.headline)
+                            .frame(width: 44, height: 44)
+                            .glassPanel(cornerRadius: 22)
+                    }
+                }
+                .padding(.horizontal, 20).padding(.top, 60)
+                Spacer()
+                VStack(spacing: 6) {
+                    Text("Scan the QR code shown by the SpatialOS PC host")
+                        .font(.subheadline.weight(.semibold))
+                    Text("Run `spatialos-host` on your computer, then point the camera at the terminal.")
+                        .font(.footnote).opacity(0.8)
+                }
+                .multilineTextAlignment(.center)
+                .padding(16)
+                .glassPanel()
+                .padding(.horizontal, 24).padding(.bottom, 60)
+            }
+        }
+        .preferredColorScheme(.dark)
+    }
+}

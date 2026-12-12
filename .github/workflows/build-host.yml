@@ -1,0 +1,31 @@
+name: Build PC host
+
+on:
+  push:
+    paths: ["pc-host/**", ".github/workflows/build-host.yml"]
+  workflow_dispatch:
+
+jobs:
+  host:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: pc-host
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-xfixes0-dev libxdo-dev libx11-dev libxtst-dev
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: spatialos-host-${{ runner.os }}
+          path: |
+            pc-host/target/release/spatialos-host
+            pc-host/target/release/spatialos-host.exe
+          if-no-files-found: ignore

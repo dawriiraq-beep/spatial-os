@@ -1,0 +1,58 @@
+import Metal
+import RealityKit
+import simd
+
+enum GlassMaterialError: Error {
+    case shaderLibraryUnavailable
+}
+
+/// Builds the RealityKit custom materials backed by `GlassShader.metal`.
+@MainActor
+enum GlassMaterial {
+    private static func library() throws -> MTLLibrary {
+        guard let lib = MetalContext.library else { throw GlassMaterialError.shaderLibraryUnavailable }
+        return lib
+    }
+
+    /// Glass panel (mode 0) or floating control bar (`barMode`) showing `texture`.
+    static func make(texture: TextureResource, aspect: Float, barMode: Bool) throws -> CustomMaterial {
+        let shader = CustomMaterial.SurfaceShader(named: "glassSurface", in: try library())
+        var material = try CustomMaterial(surfaceShader: shader, lightingModel: .lit)
+        material.blending = .transparent(opacity: 1.0)
+        material.faceCulling = .none
+        material.custom.texture = .init(texture)
+        material.custom.value = parameters(focus: 0, ambient: 1, warmth: 0, aspect: aspect, barMode: barMode)
+        return material
+    }
+
+    static func makeReticle() throws -> CustomMaterial {
+        let shader = CustomMaterial.SurfaceShader(named: "reticleSurface", in: try library())
+        var material = try CustomMaterial(surfaceShader: shader, lightingModel: .lit)
+        material.blending = .transparent(opacity: 1.0)
+        material.faceCulling = .none
+        material.custom.value = SIMD4<Float>(0, 0, 0, 0)
+        return material
+    }
+
+    static func parameters(focus: Float, ambient: Float, warmth: Float, aspect: Float, barMode: Bool) -> SIMD4<Float> {
+        SIMD4<Float>(focus, ambient, warmth, barMode ? -aspect : aspect)
+    }
+}
+
+/// Room lighting derived from the ARKit light estimate.
+struct RoomLighting: Equatable, Sendable {
+    /// 0…2 (1 = typical indoor 1000 lumens).
+    var ambient: Float = 1
+    /// -1 (cool) … +1 (warm).
+    var warmth: Float = 0
+
+    init(ambient: Float = 1, warmth: Float = 0) {
+        self.ambient = ambient
+        self.warmth = warmth
+    }
+
+    init(intensityLumens: Float, kelvin: Float) {
+        ambient = clamp(intensityLumens / 1000, 0.05, 2)
+        warmth = clamp((6500 - kelvin) / 3500, -1, 1)
+    }
+}

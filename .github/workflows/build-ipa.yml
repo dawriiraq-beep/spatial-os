@@ -1,0 +1,76 @@
+name: Build SpatialOS IPA
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Archive & package IPA
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate --spec project.yml
+
+      - name: Archive (unsigned, Release, generic iOS device)
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project SpatialOS.xcodeproj \
+            -scheme SpatialOS \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/SpatialOS.xcarchive \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            DEVELOPMENT_TEAM="" \
+            | tee build/xcodebuild.log | (command -v xcbeautify >/dev/null && xcbeautify || cat)
+
+      - name: Package SpatialOS.ipa
+        run: |
+          set -euo pipefail
+          APP="build/SpatialOS.xcarchive/Products/Applications/SpatialOS.app"
+          test -d "$APP"
+          rm -rf Payload SpatialOS.ipa
+          mkdir Payload
+          cp -R "$APP" Payload/
+          zip -qry SpatialOS.ipa Payload
+          ls -lh SpatialOS.ipa
+
+      - name: Upload SpatialOS.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: SpatialOS-ipa
+          path: SpatialOS.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload build log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: build/xcodebuild.log
+          if-no-files-found: ignore
+          retention-days: 7

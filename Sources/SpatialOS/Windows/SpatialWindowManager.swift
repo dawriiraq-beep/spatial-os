@@ -1,0 +1,450 @@
+import Foundation
+import Observation
+import simd
+import UIKit
+
+struct ViewerPose: Sendable {
+    var transform: simd_float4x4
+    var position: SIMD3<Float> { transform.translation }
+    var forward: SIMD3<Float> { transform.forward }
+    var horizontalForward: SIMD3<Float> {
+        let f = SIMD3<Float>(transform.forward.x, 0, transform.forward.z)
+        return simd_length(f) > 1e-3 ? simd_normalize(f) : SIMD3<Float>(0, 0, -1)
+    }
+}
+
+/// Owns every spatial window: lifecycle, arrangement (Spatial Snap Grid), cinema mode, focus / gaze,
+/// pointer interaction (touch, air pinch, trackpad) and layout persistence.
+@MainActor
+@Observable
+final class SpatialWindowManager {
+    // MARK: Observable UI state
+    private(set) var windows: [SpatialWindow] = []
+    private(set) var focusedID: UUID?
+    private(set) var gazeWindowID: UUID?
+    private(set) var revision = 0
+    var autoArrange = true
+
+    // MARK: Collaborators
+    let haptics: HapticsEngine
+    let audio: SpatialAudioEngine
+    @ObservationIgnored var bindings: [SpatialSceneBinding] = []
+    @ObservationIgnored var onRequestKeyboard: (@MainActor (SpatialWindow) -> Void)?
+    @ObservationIgnored var onRequestTrackpad: (@MainActor (SpatialWindow) -> Void)?
+    @ObservationIgnored var onWindowsChanged: (@MainActor () -> Void)?
+
+    // MARK: Pointer / gaze state
+    @ObservationIgnored private(set) var pointerHit: WindowHit?
+    @ObservationIgnored private var dwellCandidate: UUID?
+    @ObservationIgnored private var dwellTime: Float = 0
+    @ObservationIgnored private var active: ActivePointer?
+    @ObservationIgnored private(set) var pinchAmount: Float = 0
+    @ObservationIgnored private var lastLighting = RoomLighting()
+    @ObservationIgnored private var lastViewer = ViewerPose(transform: matrix_identity_float4x4)
+
+    private struct ActivePointer {
+        enum Mode { case dragWindow, content, bar(WindowControl?) }
+        var windowID: UUID
+        var mode: Mode
+        var distance: Float
+        var grabOffset: SIMD3<Float>
+        var lastU: Float
+        var lastV: Float
+    }
+
+    init(haptics: HapticsEngine, audio: SpatialAudioEngine) {
+        self.haptics = haptics
+        self.audio = audio
+    }
+
+    // MARK: Lookup
+
+    func window(_ id: UUID?) -> SpatialWindow? {
+        guard let id else { return nil }
+        return windows.first { $0.id == id }
+    }
+
+    var focusedWindow: SpatialWindow? { window(focusedID) ?? window(gazeWindowID) ?? windows.last }
+
+    // MARK: Lifecycle
+
+    @discardableResult
+    func openWeb(_ service: WebService, url: URL? = nil, viewer: ViewerPose) throws -> SpatialWindow {
+        let content = try WebWindowContent(service: service, url: url)
+        return add(kind: .web(service), content: content, width: service.defaultWidth, viewer: viewer)
+    }
+
+    @discardableResult
+    func openMirror(content: MirrorWindowContent, viewer: ViewerPose) -> SpatialWindow {
+        add(kind: .mirror, content: content, width: 1.25, viewer: viewer)
+    }
+
+    private func add(kind: WindowKind, content: WindowContent, width: Float, viewer: ViewerPose,
+                     id: UUID = UUID(), position: SIMD3<Float>? = nil, orientation: simd_quatf? = nil) -> SpatialWindow {
+        let forward = viewer.horizontalForward
+        let spawn = position ?? (viewer.position + forward * 1.6 + SIMD3<Float>(0, -0.05, 0))
+        let facing = orientation ?? yawFacing(viewer.position - spawn)
+        let window = SpatialWindow(id: id, kind: kind, content: content, width: width, position: spawn, orientation: facing)
+        window.lastInteraction = CACurrentMediaTime()
+        content.onChange = { [weak window] in
+            guard let window else { return }
+            window.title = window.content.title
+            window.markBarDirty()
+        }
+        windows.append(window)
+        content.start()
+        audio.register(windowID: window.id)
+        focusedID = window.id
+        revision += 1
+        haptics.play(.windowOpen)
+        audio.play(.open, at: window.position, windowID: window.id)
+        if autoArrange && position == nil { arrangeInArc(viewer: viewer) }
+        onWindowsChanged?()
+        return window
+    }
+
+    func close(_ id: UUID) {
+        guard let index = windows.firstIndex(where: { $0.id == id }) else { return }
+        let window = windows.remove(at: index)
+        audio.play(.close, at: window.position, windowID: window.id)
+        window.content.stop()
+        audio.unregister(windowID: window.id)
+        if active?.windowID == id { active = nil }
+        if focusedID == id { focusedID = windows.last?.id }
+        if gazeWindowID == id { gazeWindowID = nil }
+        revision += 1
+        if autoArrange { arrangeInArc(viewer: lastViewer) }
+        onWindowsChanged?()
+    }
+
+    func closeAll() {
+        for w in windows { close(w.id) }
+    }
+
+    func focus(_ id: UUID?) {
+        focusedID = id
+        if let w = window(id) { w.lastInteraction = CACurrentMediaTime() }
+    }
+
+    // MARK: Spatial Snap Grid
+
+    /// Lays all windows out on a horizontal arc centred on the viewer (multiple rows when crowded).
+    func arrangeInArc(viewer: ViewerPose) {
+        let items = windows.filter { !$0.isCinema }
+        guard !items.isEmpty else { return }
+        let origin = viewer.position
+        let forward = viewer.horizontalForward
+        let radius: Float = 1.65
+        let gap: Float = 0.09
+        let maxArc: Float = 2.2
+
+        func azimuth(of w: SpatialWindow) -> Float {
+            let d = SIMD3<Float>(w.targetPosition.x - origin.x, 0, w.targetPosition.z - origin.z)
+            guard simd_length(d) > 1e-3 else { return 0 }
+            let dn = simd_normalize(d)
+            return atan2f(simd_cross(forward, dn).y, simd_dot(forward, dn))
+        }
+
+        let ordered = items.sorted { azimuth(of: $0) > azimuth(of: $1) }   // left → right
+        func span(_ w: SpatialWindow) -> Float { (w.flatWidth * w.targetScale) / radius + gap }
+
+        var rows: [[SpatialWindow]] = [[]]
+        var rowSpan: Float = 0
+        for w in ordered {
+            let s = span(w)
+            if rowSpan + s > maxArc, !rows[rows.count - 1].isEmpty {
+                rows.append([])
+                rowSpan = 0
+            }
+            rows[rows.count - 1].append(w)
+            rowSpan += s
+        }
+
+        let rowHeights: [Float] = rows.map { row in row.map { $0.geometry.height * $0.targetScale }.max() ?? 0.5 }
+        let totalHeight = rowHeights.reduce(0, +) + Float(max(rows.count - 1, 0)) * 0.12
+        let baseY = origin.y - 0.05
+        var cursorY = baseY + totalHeight / 2
+
+        for (rowIndex, row) in rows.enumerated() {
+            let h = rowHeights[rowIndex]
+            let centerY = cursorY - h / 2
+            cursorY -= h + 0.12
+            let total = row.reduce(0) { $0 + span($1) } - gap
+            var angle = total / 2
+            for w in row {
+                let s = span(w) - gap
+                let center = angle - s / 2
+                angle -= span(w)
+                let rotation = simd_quatf(angle: center, axis: SIMD3<Float>(0, 1, 0))
+                let dir = rotation.act(forward)
+                var p = origin + dir * radius
+                p.y = centerY
+                w.targetPosition = p
+                w.targetOrientation = yawFacing(origin - p)
+            }
+        }
+        haptics.play(.snap)
+        if let f = focusedWindow { audio.play(.snap, at: f.targetPosition, windowID: f.id) }
+    }
+
+    // MARK: Per-window commands
+
+    func toggleCinema(_ id: UUID, viewer: ViewerPose) {
+        guard let w = window(id) else { return }
+        w.setCinema(!w.isCinema, viewer: viewer.position, forward: viewer.horizontalForward)
+        haptics.play(.cinema)
+        revision += 1
+        if !w.isCinema && autoArrange { arrangeInArc(viewer: viewer) }
+    }
+
+    func scale(_ id: UUID, by factor: Float, haptic: Bool = true) {
+        guard let w = window(id), !w.isCinema else { return }
+        w.targetScale = (w.targetScale * factor).clamped(to: 0.35...3.0)
+        if haptic { haptics.play(.tap) }
+    }
+
+    func setScale(_ id: UUID, _ value: Float) {
+        guard let w = window(id), !w.isCinema else { return }
+        w.targetScale = value.clamped(to: 0.35...3.0)
+        w.scale = w.targetScale
+    }
+
+    /// Moves a window along the line to the viewer (negative delta = closer).
+    func nudgeDistance(_ id: UUID, by delta: Float, viewer: ViewerPose, haptic: Bool = true) {
+        guard let w = window(id), !w.isCinema else { return }
+        let toWindow = w.targetPosition - viewer.position
+        let distance = simd_length(toWindow)
+        guard distance > 0.01 else { return }
+        let newDistance = (distance + delta).clamped(to: 0.5...6)
+        w.targetPosition = viewer.position + toWindow / distance * newDistance
+        if haptic { haptics.play(.tap) }
+    }
+
+    func perform(_ control: WindowControl, on id: UUID, viewer: ViewerPose) {
+        guard let w = window(id) else { return }
+        haptics.play(.tap)
+        switch control {
+        case .close: close(id)
+        case .cinema: toggleCinema(id, viewer: viewer)
+        case .smaller: scale(id, by: 0.88)
+        case .larger: scale(id, by: 1.14)
+        case .keyboard: onRequestKeyboard?(w)
+        case .trackpad: onRequestTrackpad?(w)
+        case .back, .forward, .reload:
+            w.content.perform(control)
+        }
+    }
+
+    // MARK: Pointer interaction (touch, air pinch, trackpad)
+
+    func nearestHit(_ ray: Ray) -> WindowHit? {
+        var best: WindowHit?
+        for w in windows {
+            guard let h = w.hit(ray) else { continue }
+            if best == nil || h.distance < best!.distance { best = h }
+        }
+        return best
+    }
+
+    func pointerBegan(ray: Ray, viewer: ViewerPose) {
+        guard let hit = nearestHit(ray), let w = window(hit.windowID) else {
+            active = nil
+            return
+        }
+        focus(w.id)
+        pinchAmount = 1
+        haptics.play(.pinchDown)
+        switch hit.region {
+        case .bezel where !w.isCinema:
+            active = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
+                                   grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v)
+        case .bezel, .content:
+            active = ActivePointer(windowID: w.id, mode: .content, distance: hit.distance,
+                                   grabOffset: .zero, lastU: hit.u, lastV: hit.v)
+            w.content.pointerBegan(u: hit.u, v: hit.v)
+        case .bar(let control):
+            active = ActivePointer(windowID: w.id, mode: .bar(control), distance: hit.distance,
+                                   grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v)
+        }
+    }
+
+    func pointerMoved(ray: Ray, viewer: ViewerPose) {
+        guard let a = active, let w = window(a.windowID) else { return }
+        switch a.mode {
+        case .dragWindow:
+            let p = ray.point(at: a.distance) + a.grabOffset
+            w.targetPosition = p
+            w.position = lerp(w.position, p, 0.55)
+            w.targetOrientation = yawFacing(viewer.position - p)
+        case .content:
+            if let h = w.hit(ray), case .content = h.region {
+                active?.lastU = h.u
+                active?.lastV = h.v
+                w.content.pointerMoved(u: h.u, v: h.v)
+            } else if let h = w.hit(ray) {
+                active?.lastU = h.u.clamped(to: 0...1)
+                active?.lastV = h.v.clamped(to: 0...1)
+                w.content.pointerMoved(u: active?.lastU ?? h.u, v: active?.lastV ?? h.v)
+            }
+        case .bar:
+            break
+        }
+    }
+
+    func pointerEnded(ray: Ray?, viewer: ViewerPose, cancelled: Bool = false) {
+        guard let a = active, let w = window(a.windowID) else {
+            active = nil
+            pinchAmount = 0
+            return
+        }
+        active = nil
+        pinchAmount = 0
+        haptics.play(.pinchUp)
+        switch a.mode {
+        case .dragWindow:
+            snapToGrid(w, viewer: viewer)
+        case .content:
+            w.content.pointerEnded(u: a.lastU, v: a.lastV, cancelled: cancelled)
+        case .bar(let control):
+            guard !cancelled, let control, let ray, let h = w.hit(ray), case .bar(let endControl) = h.region,
+                  endControl == control else { return }
+            perform(control, on: w.id, viewer: viewer)
+        }
+    }
+
+    /// Snaps a released window onto the nearest comfortable radius / 5° azimuth step, facing the viewer.
+    private func snapToGrid(_ w: SpatialWindow, viewer: ViewerPose) {
+        guard !w.isCinema else { return }
+        let origin = viewer.position
+        var offset = w.targetPosition - origin
+        let horizontal = SIMD3<Float>(offset.x, 0, offset.z)
+        let r = simd_length(horizontal)
+        guard r > 0.2 else { return }
+        var snapped = false
+
+        let radii: [Float] = [1.1, 1.5, 1.9, 2.4, 3.0]
+        var newR = r
+        if let nearest = radii.min(by: { abs($0 - r) < abs($1 - r) }), abs(nearest - r) < 0.16 {
+            newR = nearest
+            snapped = true
+        }
+        let step: Float = 5 * .pi / 180
+        let azimuth = atan2f(horizontal.x, horizontal.z)
+        let snappedAzimuth = (azimuth / step).rounded() * step
+        if abs(snappedAzimuth - azimuth) < step * 0.45 { snapped = true }
+        var y = offset.y
+        if abs(y) < 0.12 { y = -0.05; snapped = true }
+        offset = SIMD3<Float>(sinf(snappedAzimuth) * newR, y, cosf(snappedAzimuth) * newR)
+        w.targetPosition = origin + offset
+        w.targetOrientation = yawFacing(origin - w.targetPosition)
+        if snapped {
+            haptics.play(.snap)
+            audio.play(.snap, at: w.targetPosition, windowID: w.id)
+        }
+    }
+
+    // MARK: Frame update
+
+    /// - Parameters:
+    ///   - gazeRay: eye/head/pointer ray used for hover focus.
+    func tick(dt: Float, now: CFTimeInterval, viewer: ViewerPose, gazeRay: Ray, lighting: RoomLighting) {
+        lastViewer = viewer
+        lastLighting = lighting
+        let poseK = smoothingFactor(rate: 14, dt: dt)
+        let glowK = smoothingFactor(rate: 9, dt: dt)
+        let attentionK = smoothingFactor(rate: 4, dt: dt)
+
+        // Hover target.
+        let hit = nearestHit(gazeRay)
+        pointerHit = hit
+        let candidate = hit?.windowID
+        if candidate == gazeWindowID {
+            dwellCandidate = nil
+            dwellTime = 0
+        } else if candidate == dwellCandidate {
+            dwellTime += dt
+            let needed: Float = candidate == nil ? 0.30 : 0.09
+            if dwellTime >= needed {
+                gazeWindowID = candidate
+                dwellCandidate = nil
+                dwellTime = 0
+                if let id = candidate, let w = window(id) {
+                    haptics.play(.gazeFocus)
+                    audio.play(.focus, at: w.position, windowID: id)
+                }
+            }
+        } else {
+            dwellCandidate = candidate
+            dwellTime = 0
+        }
+
+        for w in windows {
+            // Pose smoothing.
+            let dragging = active?.windowID == w.id
+            if !dragging || !isDragWindow {
+                w.position = lerp(w.position, w.targetPosition, poseK)
+            }
+            w.orientation = simd_slerp(w.orientation, w.targetOrientation, poseK)
+            w.scale = lerp(w.scale, w.targetScale, poseK)
+
+            // Glow + audio attention.
+            let hovered = w.id == gazeWindowID || dragging
+            w.focus += ((hovered ? 1 : (w.id == focusedID ? 0.25 : 0)) - w.focus) * glowK
+            let recent = max(0, 1 - Float(now - w.lastInteraction) / 4)
+            let attentionTarget: Float = hovered ? 1 : (w.id == focusedID ? 0.6 * recent : 0)
+            w.attention += (attentionTarget - w.attention) * attentionK
+
+            w.content.tick(now: now, isFocused: hovered || w.id == focusedID)
+        }
+        audio.update(listener: viewer.transform, windows: windows, dt: dt)
+
+        let reticle = SpatialSceneBinding.ReticleState(
+            point: hit?.point,
+            normal: hit.map { simd_normalize(viewer.position - $0.point) } ?? SIMD3<Float>(0, 0, 1),
+            viewer: viewer.position,
+            pinch: pinchAmount)
+        for binding in bindings {
+            binding.sync(windows: windows, lighting: lighting, reticle: reticle)
+        }
+    }
+
+    private var isDragWindow: Bool {
+        if let a = active, case .dragWindow = a.mode { return true }
+        return false
+    }
+
+    // MARK: Persistence
+
+    func layoutSnapshot() -> PersistedLayout {
+        let entries = windows.compactMap { w -> PersistedLayout.Entry? in
+            guard case .web = w.kind else { return nil }
+            let q = w.targetOrientation.vector
+            return PersistedLayout.Entry(
+                id: w.id, service: w.kind.persistenceKey, url: w.content.persistedURL,
+                position: [w.targetPosition.x, w.targetPosition.y, w.targetPosition.z],
+                orientation: [q.x, q.y, q.z, q.w], scale: w.targetScale, isCinema: false)
+        }
+        return PersistedLayout(savedAt: Date(), windows: entries)
+    }
+
+    func saveLayout() async {
+        try? await WorldMapStore.shared.saveLayout(layoutSnapshot())
+    }
+
+    /// Re-creates saved windows at their ARWorldMap positions.
+    func restoreLayout(viewer: ViewerPose) async {
+        guard windows.isEmpty, let layout = await WorldMapStore.shared.loadLayout() else { return }
+        for entry in layout.windows {
+            guard let service = WebService(rawValue: entry.service),
+                  entry.position.count == 3, entry.orientation.count == 4 else { continue }
+            let url = entry.url.flatMap { URL(string: $0) }
+            guard let content = try? WebWindowContent(service: service, url: url) else { continue }
+            let p = SIMD3<Float>(entry.position[0], entry.position[1], entry.position[2])
+            let q = simd_quatf(ix: entry.orientation[0], iy: entry.orientation[1], iz: entry.orientation[2], r: entry.orientation[3])
+            let w = add(kind: .web(service), content: content, width: service.defaultWidth, viewer: viewer,
+                        id: entry.id, position: p, orientation: q)
+            w.targetScale = entry.scale
+            w.scale = entry.scale
+        }
+    }
+}
