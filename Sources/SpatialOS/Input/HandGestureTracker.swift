@@ -25,11 +25,12 @@ struct HandFrame: Sendable {
     var timestamp: TimeInterval
 }
 
-/// Runs Vision hand-pose detection off the main thread on `DispatchQueue.global(qos: .userInteractive)`.
+/// Runs Vision hand-pose detection off the main thread on `DispatchQueue.global(qos: .userInitiated)` — below
+/// the main thread's touch / render work, so the 15 Hz pass never delays the 120 Hz touch and gaze path.
 /// The tracker keeps at most one pass in flight, so the shared request is never used by two threads at once
 /// (hence `@unchecked Sendable`); only `HandFrame` values leave the worker.
 final class HandVisionWorker: @unchecked Sendable {
-    private let queue = DispatchQueue.global(qos: .userInteractive)
+    private let queue = DispatchQueue.global(qos: .userInitiated)
     private let request: VNDetectHumanHandPoseRequest
 
     init() {
@@ -38,8 +39,9 @@ final class HandVisionWorker: @unchecked Sendable {
         request = r
     }
 
-    /// Orientation that makes the back camera's landscape sensor buffer upright for a given interface
-    /// orientation (so hands are upright for the pose model).
+    /// Orientation that makes the back camera's landscape sensor buffer (`ARFrame.capturedImage`) upright for
+    /// the interface orientation, passed to `VNImageRequestHandler(cvPixelBuffer:orientation:)` so hands are
+    /// upright for the pose model: portrait → `.right`, landscape-right (sensor-native) → `.up`.
     static func imageOrientation(for interface: UIInterfaceOrientation) -> CGImagePropertyOrientation {
         switch interface {
         case .landscapeRight: return .up

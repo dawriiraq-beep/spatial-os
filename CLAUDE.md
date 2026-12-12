@@ -9,3 +9,11 @@ You are building **SpatialOS**, a flagship visionOS-caliber Spatial Computing OS
 
 ## Hard Rule — No Swift/Xcode on the Linux ARM server
 5. **Never download, install, or run Swift toolchains, Xcode, `swiftc`, `swift build`, or any iOS SDK on this Linux ARM server** (no `swift.org` tarballs, no `swiftc -parse`, no Docker Swift images). iOS frameworks (ARKit, RealityKit, SwiftUI, Metal…) only build on macOS via GitHub Actions (`.github/workflows/build-ipa.yml`). Verify Swift/Metal by careful manual review only; Rust (`cargo check/test`) and YAML checks are allowed locally.
+
+## Hard Rule — Head tracking & rotation math (no hand-written conventions)
+6. **Never write hand-made quaternion conjugations, convention latching / guessing (e.g. `latchConvention`), anchor-delta re-expression (`q₀⁻¹·q` conjugated into another frame), or gyro "fallbacks" layered on top of ARKit.** These caused repeated wrong-axis / drifting head rotation.
+   - **AR mode** (ARKit running, immersion < 100 %): the head pose is `ARFrame.camera.transform` only (`ARWorldTrackingConfiguration`, `worldAlignment = .gravity`). Do **not** start `CMMotionManager` or apply any CoreMotion rotation to the camera, scene root or windows — ARKit already fuses the gyroscope.
+   - **Gyro mode** (VR headset / fully immersive 360° worlds, ARKit paused): use only `MotionHeadTracker`'s single conversion `yaw · Rx(−90°) · attitude.quaternion · Rz(θ_interface)` with `.xArbitraryZVertical` (portrait 0°, landscape-right −90°, landscape-left +90°, upside-down 180°). Its result is already the render-camera orientation; do not add a second display turn.
+   - **Recenter** changes only the world-Y yaw term — never pitch or roll.
+   - Any change to this math must be checked against concrete cases in a comment (phone upright in portrait → camera +Y = world +Y; landscape-right upright → device +X = world +Y; forward −Z horizontal in both).
+7. **Hand tracking orientation:** `VNImageRequestHandler(cvPixelBuffer: ARFrame.capturedImage, orientation:)` gets `.right` in portrait and `.up` in landscape-right (from the window scene's real interface orientation). Touch, gaze and volume-button input must never depend on, or wait for, camera hand tracking.

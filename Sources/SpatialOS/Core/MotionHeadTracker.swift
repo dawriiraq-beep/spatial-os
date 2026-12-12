@@ -2,174 +2,117 @@ import CoreMotion
 import UIKit
 import simd
 
-/// 3-DoF head rotation from the gyroscope at 60 Hz, continuous with ARKit's camera pose.
+/// 3-DoF head rotation from CoreMotion, used **only while ARKit is off** (VR headset, fully immersive 360°
+/// worlds). While ARKit runs, the head pose is ARKit's `camera.transform` alone — ARKit already fuses the
+/// gyroscope, so no CoreMotion rotation is ever applied on top of it.
 ///
-/// Used three ways:
-///  • ARKit paused (VR headset, fully immersive 360° worlds): the head pose comes from here alone;
-///  • ARKit running but `.limited` / `.relocalizing`: rotation keeps following the head from here, starting at the
-///    last good ARKit pose, so turning never freezes in dim light;
-///  • the phone's own non-AR camera (`renderTransform`) is turned to the current interface orientation.
+/// One conversion, no hand-written conjugation or convention guessing:
 ///
-/// Conventions:
-///  • CoreMotion's attitude quaternion maps device-frame vectors to the reference frame (device → world): with
-///    the phone upright in portrait, pitch ≈ +90° and q rotates the device's +Y (top edge) onto world +Z (up),
-///    while gravity in the device frame is q⁻¹·(0, 0, −1) = (0, −1, 0). No run-time guessing.
-///  • The rotation since the anchor is taken in the device frame (`q₀⁻¹ · q`) and re-expressed in ARKit's camera
-///    frame, so CoreMotion's arbitrary heading never matters: a pure yaw stays a yaw, a look-down stays a pitch.
-///  • ARKit's camera frame is the sensor's landscape-right frame in every interface orientation; the pose is
-///    kept in that frame (like `ARFrame.camera.transform`) and only `renderTransform` rotates it for display.
+///     orientation = yaw · Rx(−90°) · q · Rz(θ_interface)
+///
+///  • `q` — `CMAttitude.quaternion` in the `.xArbitraryZVertical` reference frame (device → reference, Z up).
+///  • `Rx(−90°)` — reference (Z up) → RealityKit world (Y up, −Z forward): ref +Z → world +Y, ref +Y → world −Z.
+///  • `Rz(θ)` — RealityKit camera axes → device axes for the current interface orientation, so the camera's +Y
+///    is the screen's up: portrait 0°, landscape-right −90°, landscape-left +90°, upside-down 180°.
+///  • `yaw` — a rotation about world +Y only: aligns CoreMotion's arbitrary heading with the ARKit heading at
+///    hand-off, and is what `recenter()` adjusts (pitch and roll are never touched).
+///
+/// Checked cases (q maps device axes to reference axes):
+///  • Portrait, phone upright, back camera level: q sends device +Y → ref +Z; Rz(0) keeps camera +Y = device +Y;
+///    Rx(−90°) sends ref +Z → world +Y ⇒ camera +Y = world +Y. Forward −Z = device −Z (out of the back) is
+///    horizontal in the reference frame, so it stays horizontal in the world.
+///  • Landscape-right, phone upright (top edge to the left): device +X points up, q sends it → ref +Z;
+///    Rz(−90°) sends camera +Y → device +X ⇒ camera +Y = world +Y; camera +X → device −Y = screen right.
+///  • Yaw about world +Y by `a` turns the forward heading by exactly `a` and leaves the pitch (forward·Y) as is.
+///
+/// The result is directly the render camera's orientation (`pose`); no further turn is needed for display.
+/// Sampled by polling `deviceMotion` from the 120 Hz display tick (`update(interface:)`), so the newest
+/// sensor-fused attitude is used every frame with no queue hop and no smoothing lag.
 @MainActor
 final class MotionHeadTracker {
     /// One motion manager for the whole app (Apple: create a single instance).
     private static let manager = CMMotionManager()
-    static let updateInterval: TimeInterval = 1.0 / 60.0
+    /// CoreMotion's fastest device-motion rate; the display tick reads the newest sample at 120 Hz.
+    static let updateInterval: TimeInterval = 1.0 / 100.0
 
-    /// ARKit camera axes in CoreMotion device axes: x_cam = −y_dev (toward the Home / bottom edge),
-    /// y_cam = +x_dev, z_cam = +z_dev — a −90° turn about the screen normal.
-    private static let cameraToDevice = simd_quatf(angle: -Float.pi / 2, axis: SIMD3<Float>(0, 0, 1))
-    private static let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-    /// Light SLERP toward each new sample (60 Hz): removes sensor jitter with ~10 ms of lag.
-    private static let smoothing: Float = 0.6
+    /// Reference frame (Z up) → RealityKit world (Y up).
+    private static let referenceToWorld = simd_quatf(angle: -Float.pi / 2, axis: SIMD3<Float>(1, 0, 0))
+    private static let worldUp = SIMD3<Float>(0, 1, 0)
 
-    /// Device → world attitude at the anchor. Set only from a valid, stable sample (never from the first,
-    /// possibly unsettled reading after start).
-    private var baseMotion: simd_quatf?
-    /// ARKit camera orientation / position the rotation continues from.
-    private var baseAR = MotionHeadTracker.identity
-    private var position = SIMD3<Float>.zero
-    /// Yaw about world +Y applied after the gyro rotation (`recenter`).
-    private var yawCorrection = MotionHeadTracker.identity
-    private var latestMotion: simd_quatf?
-    private var previousSample: simd_quatf?
-    private var stableSamples = 0
-    private var smoothed: simd_quatf?
     private(set) var isRunning = false
-    /// Camera pose in ARKit's camera convention (continuous with `ARFrame.camera.transform`).
+    /// Render-camera pose (RealityKit convention, +Y = screen up for the current interface orientation).
     private(set) var pose = matrix_identity_float4x4
-    /// A valid gyro anchor exists, so `pose` follows the head.
-    var isTracking: Bool { isRunning && baseMotion != nil }
+    private var position = SIMD3<Float>.zero
+    /// Heading (radians about world +Y) the view was facing at hand-off; `recenter()` returns to it.
+    private var referenceHeading: Float = 0
+    /// Rotation about world +Y applied in front of the converted attitude.
+    private var yaw = simd_quatf(angle: 0, axis: MotionHeadTracker.worldUp)
+    /// The yaw has been set from the first valid sample after `start(from:)`.
+    private var aligned = false
 
-    /// Starts the 60 Hz updates (idempotent). Corrected-Z-vertical reference: magnetometer-corrected heading, so
-    /// no slow yaw drift during long sessions.
-    func start() {
+    /// Starts CoreMotion and continues from `transform` (ARKit's camera pose when ARKit is paused, or the last
+    /// gyro pose when returning to the foreground): same position, same heading.
+    func start(from transform: simd_float4x4) {
+        position = transform.translation
+        referenceHeading = Self.heading(of: simd_normalize(simd_quatf(transform)))
+        yaw = simd_quatf(angle: 0, axis: Self.worldUp)
+        aligned = false
+        // Until the first sample arrives: level, facing the hand-off heading.
+        pose = simd_float4x4(translation: position, rotation: simd_quatf(angle: referenceHeading, axis: Self.worldUp))
         guard !isRunning else { return }
         let manager = Self.manager
-        guard manager.isDeviceMotionAvailable else { return }
-        isRunning = true
-        previousSample = nil
-        stableSamples = 0
+        guard manager.isDeviceMotionAvailable,
+              CMMotionManager.availableAttitudeReferenceFrames().contains(.xArbitraryZVertical) else { return }
         manager.deviceMotionUpdateInterval = Self.updateInterval
-        let frames = CMMotionManager.availableAttitudeReferenceFrames()
-        let reference: CMAttitudeReferenceFrame = frames.contains(.xArbitraryCorrectedZVertical)
-            ? .xArbitraryCorrectedZVertical : .xArbitraryZVertical
-        manager.startDeviceMotionUpdates(using: reference, to: .main) { @Sendable [weak self] motion, _ in
-            guard let motion else { return }
-            let q = motion.attitude.quaternion
-            // Delivered on the main queue: handle it synchronously (no extra hop, no added latency).
-            MainActor.assumeIsolated {
-                self?.ingest(simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w)))
-            }
-        }
-    }
-
-    /// Starts (if needed) and continues from the ARKit camera transform at the moment ARKit is paused.
-    func start(from arTransform: simd_float4x4) {
-        start()
-        rebase(to: arTransform)
+        manager.startDeviceMotionUpdates(using: .xArbitraryZVertical)
+        isRunning = true
     }
 
     func stop() {
         guard isRunning else { return }
         Self.manager.stopDeviceMotionUpdates()
         isRunning = false
-        baseMotion = nil
-        latestMotion = nil
-        previousSample = nil
-        stableSamples = 0
-        smoothed = nil
+        aligned = false
     }
 
-    /// Re-anchors the rotation to an ARKit camera transform (called every frame while ARKit tracks normally, so a
-    /// tracking loss continues from the last good pose). Pairs it with the newest gyro sample once the gyro has
-    /// produced a stable anchor; before that the anchor still waits for a stable reading.
-    func rebase(to arTransform: simd_float4x4) {
-        baseAR = simd_normalize(simd_quatf(arTransform))
-        position = arTransform.translation
-        yawCorrection = Self.identity
-        if baseMotion != nil, let latest = latestMotion { baseMotion = latest }
-        smoothed = baseAR
-        pose = arTransform
+    /// Reads the newest attitude and converts it for `interface` (read live every frame, so the pose is right
+    /// even while a rotation to landscape is still being applied).
+    func update(interface: UIInterfaceOrientation) {
+        guard isRunning, let motion = Self.manager.deviceMotion else { return }
+        let q = motion.attitude.quaternion
+        let attitude = simd_quatf(ix: Float(q.x), iy: Float(q.y), iz: Float(q.z), r: Float(q.w))
+        guard Self.isValid(attitude) else { return }
+        let device = simd_normalize(Self.referenceToWorld * simd_normalize(attitude) * Self.cameraToDevice(interface))
+        if !aligned {
+            yaw = simd_quatf(angle: referenceHeading - Self.heading(of: device), axis: Self.worldUp)
+            aligned = true
+        }
+        pose = simd_float4x4(translation: position, rotation: simd_normalize(yaw * device))
     }
 
-    /// Re-centres the view in front of the user: the current heading becomes the anchor's heading (pitch and
-    /// roll untouched), so content that was straight ahead at the anchor is straight ahead again.
+    /// Yaw-only recenter: the current heading becomes the hand-off heading (where the windows were laid out).
+    /// Pitch and roll are untouched.
     func recenter() {
-        guard let current = smoothed else { return }
-        let unCorrected = yawCorrection.inverse * current
-        let target = Self.heading(of: baseAR)
-        let now = Self.heading(of: unCorrected)
-        yawCorrection = simd_quatf(angle: target - now, axis: SIMD3<Float>(0, 1, 0))
-        let orientation = simd_normalize(yawCorrection * unCorrected)
-        smoothed = orientation
-        pose = simd_float4x4(translation: position, rotation: orientation)
+        guard aligned else { return }
+        let current = simd_normalize(simd_quatf(pose))
+        let correction = simd_quatf(angle: referenceHeading - Self.heading(of: current), axis: Self.worldUp)
+        yaw = simd_normalize(correction * yaw)
+        pose = simd_float4x4(translation: position, rotation: simd_normalize(correction * current))
     }
 
-    /// `pose` turned for a RealityKit camera entity rendering the given interface orientation (the camera's +Y
-    /// must be the screen's up). Identity turn for landscape-right, the sensor's native orientation.
-    func renderTransform(for interface: UIInterfaceOrientation) -> simd_float4x4 {
-        Self.renderTransform(pose, for: interface)
-    }
+    // MARK: Conversion helpers
 
-    /// Turns an ARKit-convention camera transform into one whose +Y is the screen's up for `interface`.
-    ///  portrait:            x_screen = y_cam,  y_screen = −x_cam  → +90° about the view axis
-    ///  landscape-left:      x_screen = −x_cam, y_screen = −y_cam  → 180°
-    ///  portrait upside-down: x_screen = −y_cam, y_screen = x_cam  → −90°
-    static func renderTransform(_ transform: simd_float4x4, for interface: UIInterfaceOrientation) -> simd_float4x4 {
+    /// RealityKit camera axes → CoreMotion device axes for an interface orientation (rotation about the screen
+    /// normal, device +Z). Landscape-right: screen-up = device +X, screen-right = device −Y.
+    private static func cameraToDevice(_ interface: UIInterfaceOrientation) -> simd_quatf {
         let angle: Float
         switch interface {
-        case .portrait: angle = .pi / 2
-        case .landscapeLeft: angle = .pi
-        case .portraitUpsideDown: angle = -.pi / 2
+        case .landscapeRight: angle = -.pi / 2
+        case .landscapeLeft: angle = .pi / 2
+        case .portraitUpsideDown: angle = .pi
         default: angle = 0
         }
-        guard angle != 0 else { return transform }
-        let rotation = simd_normalize(simd_quatf(transform) * simd_quatf(angle: angle, axis: SIMD3<Float>(0, 0, 1)))
-        return simd_float4x4(translation: transform.translation, rotation: rotation)
-    }
-
-    // MARK: Samples
-
-    private func ingest(_ raw: simd_quatf) {
-        guard isRunning, Self.isValid(raw) else { return }
-        let sample = simd_normalize(raw)
-        latestMotion = sample
-        guard let base = baseMotion else {
-            // Anchor only on a stable reading: three consecutive samples, each < ~6° from the previous one
-            // (rejects the unsettled first readings after start). Once anchored, every valid sample is used —
-            // a fast head turn is never dropped.
-            if let previous = previousSample, Self.angle(between: previous, and: sample) < 0.1 {
-                stableSamples += 1
-            } else {
-                stableSamples = 0
-            }
-            previousSample = sample
-            if stableSamples >= 2 {
-                baseMotion = sample
-                previousSample = nil
-                stableSamples = 0
-            }
-            return
-        }
-        // Device-frame rotation since the anchor, conjugated into the camera frame, applied to the anchor pose.
-        let deltaDevice = base.inverse * sample
-        let deltaCamera = Self.cameraToDevice.inverse * deltaDevice * Self.cameraToDevice
-        let target = simd_normalize(yawCorrection * baseAR * deltaCamera)
-        let previous = smoothed ?? target
-        // Shortest-path SLERP (q and −q are the same rotation): never a flip.
-        let aligned = simd_dot(previous.vector, target.vector) < 0 ? simd_quatf(vector: -target.vector) : target
-        let orientation = simd_normalize(simd_slerp(previous, aligned, Self.smoothing))
-        smoothed = orientation
-        pose = simd_float4x4(translation: position, rotation: orientation)
+        return simd_quatf(angle: angle, axis: SIMD3<Float>(0, 0, 1))
     }
 
     private static func isValid(_ q: simd_quatf) -> Bool {
@@ -179,17 +122,13 @@ final class MotionHeadTracker {
         return length > 0.9 && length < 1.1
     }
 
-    private static func angle(between a: simd_quatf, and b: simd_quatf) -> Float {
-        let d = min(abs(simd_dot(a.vector, b.vector)), 1)
-        return 2 * acos(d)
-    }
-
-    /// Heading (radians about world +Y) of a camera's forward (−Z) axis; 0 = looking along −Z.
+    /// Heading (radians about world +Y) of a camera's forward (−Z) axis; 0 = looking along −Z. A rotation of
+    /// `a` about +Y changes it by exactly `a`, independent of the camera's roll.
     private static func heading(of orientation: simd_quatf) -> Float {
         let f = orientation.act(SIMD3<Float>(0, 0, -1))
         guard simd_length(SIMD2<Float>(f.x, f.z)) > 1e-3 else {
-            // Looking straight up / down: use the camera's up axis projected to the floor instead.
-            let u = orientation.act(SIMD3<Float>(0, 1, 0))
+            // Looking straight down (up): the camera's up (down) axis points along the horizontal heading.
+            let u = orientation.act(SIMD3<Float>(0, 1, 0)) * (f.y < 0 ? 1 : -1)
             return atan2(-u.x, -u.z)
         }
         return atan2(-f.x, -f.z)

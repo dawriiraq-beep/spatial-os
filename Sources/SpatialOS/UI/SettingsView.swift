@@ -77,6 +77,9 @@ struct SettingsView: View {
                         dismiss()
                         model.enterVR()
                     }
+                    if model.isGyroHeadTracking {
+                        Button("Recenter view (yaw only)") { model.recenterHead() }
+                    }
                     Stepper("IPD: \(model.vr.ipdMillimeters) mm", value: $vr.ipdMillimeters, in: 55...72)
                     Stepper("Lens correction: \(model.vr.lensStrength)", value: $vr.lensStrength, in: 0...50, step: 2)
                     Picker("World", selection: Binding(
