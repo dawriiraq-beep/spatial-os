@@ -106,10 +106,14 @@ final class SpatialWindowManager {
 
     // MARK: Lifecycle
 
+    /// Opens a web app. Without `position` it spawns in front of the viewer (and auto-arranges); with one it is
+    /// placed exactly there (workspace restore).
     @discardableResult
-    func openWeb(_ service: WebService, url: URL? = nil, viewer: ViewerPose) throws -> SpatialWindow {
+    func openWeb(_ service: WebService, url: URL? = nil, viewer: ViewerPose,
+                 position: SIMD3<Float>? = nil, orientation: simd_quatf? = nil) throws -> SpatialWindow {
         let content = try WebWindowContent(service: service, url: url)
-        return add(kind: .web(service), content: content, width: service.defaultWidth, viewer: viewer)
+        return add(kind: .web(service), content: content, width: service.defaultWidth, viewer: viewer,
+                   position: position, orientation: orientation)
     }
 
     @discardableResult

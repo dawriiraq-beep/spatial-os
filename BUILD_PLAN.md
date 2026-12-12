@@ -90,9 +90,10 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] Roll lock: `SpatialWindow.orientation` / `targetOrientation` are projected to pure yaw in `didSet` (ARKit anchor refinements, restored layouts, drags)
 - [x] Tidy: arc arrangement counts the capsule + grab pill under every window (no overlapping rows); dock "Tidy" glyph, control-center "Tidy"
 - [x] Cinema Mode button on every window capsule: 3 m-radius ~95° curved screen, other windows hidden, surroundings dimmed by a fading dark sphere; one cinema screen at a time
-- [ ] Six Metal 360° worlds (Alpine Lake Dawn, Desert Night Stars, Above the Clouds, Tropical Lagoon, IMAX Theater with ambilight, Rainy Neon Loft) with per-world particles and directional light; progressive portal blend 1 %→100 %
-- [ ] visionOS Home View: curved 3-row 3D grid of glossy round icons (sprite glass), hover lift + glow + parallax depth, Apps / Worlds tabs, paging
-- [ ] Spatial Workspaces: save / restore named window arrangements (viewer-relative), world and immersion included
+- [x] Six Metal 360° worlds in `Environments.metal` (≤ 3 fbm4 per pixel, seam-free periodic noise): Alpine Lake Dawn (rippling mirror lake, alpenglow, dawn clouds, mist), Desert Night Stars (Milky Way with dust lanes, twinkling stars, moon, shooting stars, rippled dunes), Above the Clouds (golden cloud sea, god rays, cirrus), Tropical Lagoon (caustics, turquoise shallows, islands, sun glitter), IMAX Theater (true ambilight: left / centre / right screen colours packed 24-bit into `custom_parameter`), Rainy Neon Loft (skyline, flickering neon, balcony, wet tiles, rain); per-world 3D particles (pollen, embers, sparkles, spray, dust, rain) and a `DirectionalLight` key light (IMAX: the picture's colour / brightness); gaze ripples on the water worlds
+- [x] Progressive immersion: the world opens as a soft-edged portal anchored to the heading at selection and widens with the dial until it wraps around at 100 %
+- [x] visionOS Home View (`HomeView`): curved 6×3 grid on a 1.35 m arc (bowl: outer rows nearer), every icon its own 3D sprite panel (glossy gradient sphere, specular, glyph, rim, label) — hover floats it 4.5 cm toward you, grows 12 % and adds a glass halo (`glassSurface` sprite mode); staggered cascade; Apps / Worlds tabs + paging capsule; replaces the flat launcher and the 2D library card
+- [x] Spatial Workspaces: named, viewer-relative window arrangements (+ world and immersion) in `workspaces.json`; one-tap restore from the dock's More ▸ Workspaces menu, manage sheet (save with name, rename, delete)
 
 ## Verification status
 
@@ -104,6 +105,7 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 | Phase 1–6 Swift files: `swiftc -parse` + `MirrorProtocol.swift` Swift 6 compile (done once, before the no-Swift-on-Linux rule) | pass |
 | Phase 7–8 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
 | Phase 10 Swift / Metal files | manual review (Swift 6 isolation, `@Sendable` boxes for cross-queue frames, imports) + bracket-balance check; compiled by `build-ipa.yml` |
+| Phase 11 Swift / Metal files | manual review + bracket-balance check; 11A compiled green in `build-ipa.yml` (run 48958911863), 11B compiled by `build-ipa.yml` |
 | Swift files importing ARKit / RealityKit / Metal / VideoToolbox / Vision / SwiftUI | **not compiled** (no Xcode/macOS here); first full compile happens in the `build-ipa.yml` job |
 | `project.yml` / workflows YAML parse | pass |
 | Concurrency audit (manual): `@MainActor` isolation for all UI/AR/RealityKit types, `@Sendable` system callbacks, `@unchecked Sendable` only for lock/queue-confined `MirrorClient`, `HEVCDecoder`, `FrameMailbox`, `PixelBufferBox`, `UncheckedBox` | done |

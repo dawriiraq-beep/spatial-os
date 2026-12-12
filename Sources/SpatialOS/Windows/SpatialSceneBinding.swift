@@ -86,16 +86,28 @@ final class CinemaDimmer {
 
 /// Everything the scene needs to draw the immersive environment this frame.
 struct EnvironmentState {
-    var id: Int?                 // nil = no environment
+    var id: Int?                 // nil = no environment (shader id = `ImmersiveEnvironment.rawValue`)
     var immersion: Float         // 0…1
-    var ambient: SIMD3<Float>    // average colour of the active window (IMAX light spill)
+    var ambient: SIMD3<Float>    // linear centre colour of the watched window (IMAX light spill)
+    /// IMAX ambilight: left / centre / right edge colours, each packed into one float (24-bit RGB).
+    var packedAmbilight: SIMD3<Float>
+    /// World yaw: the sphere's −Z (the world's front) faces where the viewer looked when it appeared.
+    var heading: simd_quatf
     var viewer: SIMD3<Float>
     var floorY: Float
     var rippleCenter: SIMD2<Float>
     var rippleAge: Float
+    var waterFloor: Bool
+    /// World key light (linear colour, lux, travel direction in world space).
+    var lightColor: SIMD3<Float>
+    var lightLux: Float
+    var lightDirection: SIMD3<Float>
 
-    static let none = EnvironmentState(id: nil, immersion: 0, ambient: .zero, viewer: .zero, floorY: -1.4,
-                                       rippleCenter: .zero, rippleAge: 99)
+    static let none = EnvironmentState(id: nil, immersion: 0, ambient: .zero, packedAmbilight: .zero,
+                                       heading: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1), viewer: .zero, floorY: -1.4,
+                                       rippleCenter: .zero, rippleAge: 99, waterFloor: false,
+                                       lightColor: SIMD3<Float>(1, 1, 1), lightLux: 0,
+                                       lightDirection: SIMD3<Float>(0, -1, 0))
 }
 
 struct ReticleState {
@@ -130,6 +142,7 @@ final class SpatialSceneBinding {
         root.addChild(environment.sphere)
         root.addChild(environment.ground)
         root.addChild(environment.particles)
+        root.addChild(environment.light)
         root.addChild(dimmer.entity)
         root.addChild(reticle.entity)
     }

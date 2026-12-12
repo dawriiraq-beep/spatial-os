@@ -32,12 +32,14 @@ final class AppModel {
     let assistant = SpatialVisionAssistant()
     let cameraControl = CameraControlBridge()
     let textInput = SpatialTextInputBridge()
-    let appLauncher = DeviceAppLauncher()
 
     // MARK: UI state
     var showQRScanner = false
     var showSettings = false
     var showURLEntry = false
+    var showWorkspaces = false
+    /// Saved Spatial Workspaces (newest first).
+    private(set) var workspaces: [SpatialWorkspace] = []
     var keyboardTarget: KeyboardTarget?
     /// Gaze-dwell fallback while no hand is visible to the back camera.
     var dwellFallback = true
@@ -91,6 +93,8 @@ final class AppModel {
     @ObservationIgnored private var lastPanelHit: PanelHit?
     @ObservationIgnored private var lastWindowHit: WindowHit?
     private(set) var trackingFrozen = false
+    /// Mirrors `panels.home.isOpen` for SwiftUI (the dock's Apps glyph).
+    private(set) var homeOpen = false
     @ObservationIgnored private var cachedControlCenter: ControlCenterState?
     @ObservationIgnored private var cachedControlCenterTime: CFTimeInterval = 0
     @ObservationIgnored private var keyboardHighlight: String?
@@ -295,6 +299,10 @@ final class AppModel {
         // The camera starts synchronously, before anything else is loaded (the saved room map follows in the
         // background and relocalizes the session when it arrives).
         ar.start(restoringSavedMap: true)
+        Task { [weak self] in
+            let saved = await WorldMapStore.shared.loadWorkspaces()
+            self?.workspaces = saved
+        }
         driver.onTick = { [weak self] link in self?.tick(link) }
         driver.start()
     }
@@ -375,6 +383,11 @@ final class AppModel {
         }
     }
 
+    /// Worlds menu "Real room": the live camera immediately (no fade-out of the world).
+    func showRealRoom() {
+        restoreLivePassthrough()
+    }
+
     /// Live camera, now: no world, 0 % immersion, AR camera mode with the camera-feed background, ARKit
     /// running (re-run even if it already was, so a stalled camera never leaves a grey / frozen backdrop).
     private func restoreLivePassthrough() {
@@ -453,7 +466,8 @@ final class AppModel {
                                     warmth: lerp(smoothedLighting.warmth, world.warmth, world.weight))
 
         let ray = hoverRay(viewer: viewer, dt: dt)
-        let envState = environments.update(dt: dt, now: now, viewer: viewer.position, windows: windows.windows,
+        let envState = environments.update(dt: dt, now: now, viewer: viewer.position, viewerForward: viewer.forward,
+                                           windows: windows.windows,
                                            focusedID: windows.gazeWindowID ?? windows.focusedID, pointerRay: ray)
         updateOcclusion(immersion: environments.immersion)
 
@@ -466,6 +480,8 @@ final class AppModel {
         for p in panels.all { p.hoverGlow += (((panelWins && panelHit?.panel === p) ? 1 : 0) - p.hoverGlow) * 0.2 }
         keyboardHighlight = (panelWins && panelHit?.panel === panels.keyboard) ? panelHit?.button?.id : nil
         panels.dockHighlight = (panelWins && panelHit?.panel === panels.dock) ? panelHit?.button?.id : nil
+        panels.home.barHighlight = (panelWins && panelHit?.panel === panels.home.bar) ? panelHit?.button?.id : nil
+        if homeOpen != panels.home.isOpen { homeOpen = panels.home.isOpen }
         let dwell = updateDwell(dt: dt, now: now, panelHit: panelWins ? panelHit : nil, windowHit: windowHit)
 
         // 3D air cursor: a ring in space along the hand ray (on the window / panel it points at, else 1 m
@@ -540,7 +556,6 @@ final class AppModel {
             answer: answer,
             controlCenterEnabled: vrActive || glassesActive,
             keyboard: keyboard,
-            launcher: panels.wantsLauncher ? appLauncher.artworkState : nil,
             keyboardPlacement: placement)
     }
 
@@ -606,7 +621,7 @@ final class AppModel {
     func handlePanelButton(panel: String, button: String) {
         switch (panel, button) {
         case ("control-center", "home"): tidyWindows()
-        case ("control-center", "apps"): toggleLauncher()
+        case ("control-center", "apps"): toggleHome()
         case ("control-center", "environment"): environments.cycle()
         case ("control-center", "assistant"): assistant.toggleListening()
         case ("control-center", "cinema"):
@@ -623,7 +638,7 @@ final class AppModel {
         case ("answer", "close"):
             panels.hideAnswer()
             assistant.stopSpeaking()
-        case ("dock", "apps"): toggleLauncher()
+        case ("dock", "apps"): toggleHome()
         case ("dock", "control"): toggleControlCenter()
         case ("dock", "exit"): exitVR()
         case ("dock", "ipd"):
@@ -632,11 +647,8 @@ final class AppModel {
             if let service = WebService(rawValue: String(button.dropFirst(5))) { open(service) }
         case ("answer", "type"): presentAssistantKeyboard()
         case ("keyboard", _): textInput.handleKey(button)
-        case ("launcher", "close"): panels.wantsLauncher = false
-        case ("launcher", "page-"): appLauncher.previousPage()
-        case ("launcher", "page+"): appLauncher.nextPage()
-        case ("launcher", _) where button.hasPrefix("app:"):
-            if let app = appLauncher.app(id: String(button.dropFirst(4))) { openInGlasses(app) }
+        case (let id, _) where id.hasPrefix("home"):
+            handleHomeButton(button)
         case ("answer", "speak"):
             if assistant.phase == .speaking { assistant.stopSpeaking() } else { assistant.speak(assistant.answer) }
         default: break
@@ -786,7 +798,7 @@ final class AppModel {
         windows.toggleCinema(hit.windowID, viewer: currentViewer)
     }
 
-    // MARK: Launcher actions
+    // MARK: App actions
 
     func open(_ service: WebService) {
         do {
@@ -816,6 +828,58 @@ final class AppModel {
 
     func arrange() {
         windows.arrangeInArc(viewer: currentViewer)
+    }
+
+    // MARK: Spatial Workspaces
+
+    /// Saves the current windows (viewer-relative), world and immersion as a named workspace.
+    func saveWorkspace(named name: String? = nil) {
+        let entries = windows.workspaceWindows(viewer: currentViewer)
+        guard !entries.isEmpty else {
+            haptics.play(.error)
+            announce("Open some windows first")
+            return
+        }
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = trimmed.isEmpty ? "Workspace \(workspaces.count + 1) · \(Self.clockFormatter.string(from: Date()))" : trimmed
+        let workspace = SpatialWorkspace(id: UUID(), name: title, createdAt: Date(), windows: entries,
+                                         environment: environments.current?.rawValue,
+                                         immersion: environments.immersionTarget)
+        workspaces.insert(workspace, at: 0)
+        persistWorkspaces()
+        haptics.play(.snap)
+        announce("Saved “\(title)”")
+    }
+
+    /// One tap: closes everything and brings the workspace back around you (world and immersion included).
+    func restoreWorkspace(_ workspace: SpatialWorkspace) {
+        let viewer = currentViewer
+        let opened = windows.restore(workspace, viewer: viewer)
+        if let raw = workspace.environment, let world = ImmersiveEnvironment(rawValue: raw), !vrActive {
+            environments.select(world, immersion: workspace.immersion)
+        } else if !vrActive {
+            restoreLivePassthrough()
+        }
+        scheduleLayoutSave()
+        haptics.play(.windowOpen)
+        announce("“\(workspace.name)” — \(opened) window\(opened == 1 ? "" : "s")")
+    }
+
+    func deleteWorkspace(_ workspace: SpatialWorkspace) {
+        workspaces.removeAll { $0.id == workspace.id }
+        persistWorkspaces()
+    }
+
+    func renameWorkspace(_ workspace: SpatialWorkspace, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = workspaces.firstIndex(where: { $0.id == workspace.id }) else { return }
+        workspaces[index].name = trimmed
+        persistWorkspaces()
+    }
+
+    private func persistWorkspaces() {
+        let snapshot = workspaces
+        Task { try? await WorldMapStore.shared.saveWorkspaces(snapshot) }
     }
 
     /// "Tidy": every open window side by side on a comfortable arc in front of you, no overlaps.
@@ -910,9 +974,41 @@ final class AppModel {
 
     // MARK: Device apps & gestures
 
-    func toggleLauncher() {
-        panels.wantsLauncher.toggle()
+    /// Opens / closes the visionOS Home View in front of the viewer.
+    func toggleHome() {
+        panels.home.toggle(viewer: currentViewer)
         haptics.play(.snap)
+        audio.playUI(.glassClick, at: currentViewer.position + currentViewer.horizontalForward * 1.2)
+    }
+
+    /// Home View: tabs, paging, close, and the icons themselves (apps, worlds, PC mirror).
+    private func handleHomeButton(_ button: String) {
+        let home = panels.home
+        switch button {
+        case "tab-apps": home.setTab(.apps)
+        case "tab-worlds": home.setTab(.worlds)
+        case "page-": home.previousPage()
+        case "page+": home.nextPage()
+        case "close": home.close()
+        default:
+            guard let item = home.item(forButton: button) else { return }
+            switch item.action {
+            case .app(let id):
+                if let app = DeviceAppCatalog.app(id: id) { openInGlasses(app) }
+            case .world(let raw):
+                home.close()
+                if let world = ImmersiveEnvironment(rawValue: raw) {
+                    environments.select(world)
+                    announce("\(world.title) — turn the dial for more or less immersion")
+                } else {
+                    restoreLivePassthrough()
+                    announce("Real room")
+                }
+            case .pcMirror:
+                home.close()
+                beginPCMirror()
+            }
+        }
     }
 
     func toggleControlCenter() {
@@ -929,7 +1025,7 @@ final class AppModel {
             } else if let web = app.webURL, let url = URL(string: web) {
                 try windows.openWeb(.browser, url: url, viewer: currentViewer)
             }
-            panels.wantsLauncher = false
+            panels.home.close()
             announce("\(app.name) opened")
         } catch {
             haptics.play(.error)

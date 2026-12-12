@@ -7,7 +7,6 @@ import simd
 struct HUDView: View {
     @Environment(AppModel.self) private var model
     @State private var urlText = ""
-    @State private var showLibrary = false
 
     var body: some View {
         @Bindable var model = model
@@ -32,15 +31,10 @@ struct HUDView: View {
                 if model.assistant.phase != .idle {
                     AssistantChip()
                 }
-                if showLibrary {
-                    AppLibraryCard(isPresented: $showLibrary)
-                        .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
-                }
-                GlassDock(showLibrary: $showLibrary)
+                GlassDock()
                     .padding(.bottom, 26)
             }
             .padding(.horizontal, 16)
-            .animation(.spring(response: 0.34, dampingFraction: 0.82), value: showLibrary)
         }
         .alert("Open address or search", isPresented: $model.showURLEntry) {
             TextField("example.com", text: $urlText)
@@ -141,7 +135,6 @@ private struct DepthBarView: View {
 /// icon is ever clipped.
 private struct GlassDock: View {
     @Environment(AppModel.self) private var model
-    @Binding var showLibrary: Bool
 
     static let maxWidth: CGFloat = 340
     static let cornerRadius: CGFloat = 28
@@ -152,15 +145,16 @@ private struct GlassDock: View {
     var body: some View {
         let listening = model.assistant.phase == .listening
         HStack(spacing: Self.spacing) {
-            DockGlyphButton(symbol: "square.grid.2x2.fill", label: "Apps", selected: showLibrary) {
-                showLibrary.toggle()
+            // Apps opens the visionOS Home View: a curved 3D grid of icons floating in the room.
+            DockGlyphButton(symbol: "square.grid.2x2.fill", label: "Apps", selected: model.homeOpen) {
+                model.toggleHome()
             }
             Menu {
                 ForEach(ImmersiveEnvironment.allCases) { env in
                     Button { model.environments.select(env) } label: { Label(env.title, systemImage: env.symbol) }
                 }
                 Divider()
-                Button("Real room", systemImage: "camera.viewfinder") { model.environments.select(nil) }
+                Button("Real room", systemImage: "camera.viewfinder") { model.showRealRoom() }
             } label: {
                 DockGlyph(symbol: model.environments.current?.symbol ?? "globe.europe.africa.fill",
                           selected: model.environments.current != nil)
@@ -168,7 +162,6 @@ private struct GlassDock: View {
             .buttonStyle(SpringPressStyle())
             .accessibilityLabel("Worlds")
             DockGlyphButton(symbol: "visionpro", label: "VR mode", selected: model.vrActive) {
-                showLibrary = false
                 model.enterVR()
             }
             DockGlyphButton(symbol: listening ? "waveform" : "mic.fill", label: "Assistant", selected: listening) {
@@ -181,6 +174,16 @@ private struct GlassDock: View {
                 model.tidyWindows()
             }
             Menu {
+                Menu {
+                    ForEach(model.workspaces) { workspace in
+                        Button(workspace.name, systemImage: "square.stack.3d.up") { model.restoreWorkspace(workspace) }
+                    }
+                    if !model.workspaces.isEmpty { Divider() }
+                    Button("Save Current Layout", systemImage: "plus.square.on.square") { model.saveWorkspace() }
+                    Button("Manage Workspaces…", systemImage: "slider.horizontal.3") { model.showWorkspaces = true }
+                } label: {
+                    Label("Workspaces", systemImage: "square.stack.3d.up.fill")
+                }
                 Button("Keyboard", systemImage: "keyboard") { model.toggleKeyboard() }
                 Button("PC Mirror", systemImage: "display") { model.beginPCMirror() }
                 Button("Address / Search", systemImage: "link") { model.presentAddressKeyboard() }
@@ -245,72 +248,6 @@ private struct DockGlyph: View {
             .shadow(color: selected ? tint.opacity(0.6) : .clear, radius: selected ? 10 : 0)
             .contentShape(Circle())
             .animation(.smooth(duration: 0.2), value: selected)
-    }
-}
-
-// MARK: App library
-
-/// Glass card above the dock with every embedded web app plus the device-app launcher and PC mirror.
-private struct AppLibraryCard: View {
-    @Environment(AppModel.self) private var model
-    @Binding var isPresented: Bool
-
-    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
-
-    var body: some View {
-        LazyVGrid(columns: columns, spacing: 12) {
-            ForEach(WebService.allCases) { service in
-                let tint = Color(red: service.tint.x, green: service.tint.y, blue: service.tint.z)
-                LibraryTile(symbol: service.symbol, title: service.title, tint: tint,
-                            selected: model.focusedService == service) {
-                    model.open(service)
-                    isPresented = false
-                }
-            }
-            LibraryTile(symbol: "circle.grid.3x3.fill", title: "More Apps", tint: .purple, selected: false) {
-                model.toggleLauncher()
-                isPresented = false
-            }
-            LibraryTile(symbol: "display", title: "PC Mirror", tint: .teal, selected: model.mirror.isActive) {
-                model.beginPCMirror()
-                isPresented = false
-            }
-        }
-        .padding(14)
-        .frame(maxWidth: GlassDock.maxWidth)
-        .glassCapsule(cornerRadius: GlassDock.cornerRadius)
-    }
-}
-
-private struct LibraryTile: View {
-    let symbol: String
-    let title: String
-    let tint: Color
-    let selected: Bool
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            VStack(spacing: 5) {
-                Image(systemName: symbol)
-                    .font(.system(size: 21, weight: .semibold))
-                    .symbolRenderingMode(.hierarchical)
-                    .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.78)], startPoint: .top, endPoint: .bottom))
-                    .frame(width: 50, height: 50)
-                    .background(Circle().fill(LinearGradient(colors: [tint.opacity(selected ? 0.6 : 0.38), .white.opacity(0.05)],
-                                                             startPoint: .topLeading, endPoint: .bottomTrailing)))
-                    .overlay(Circle().strokeBorder(.white.opacity(selected ? 0.7 : 0.25), lineWidth: 0.5))
-                    .shadow(color: selected ? tint.opacity(0.7) : .clear, radius: selected ? 9 : 0)
-                Text(title)
-                    .font(.system(size: 10, weight: .medium))
-                    .foregroundStyle(.white.opacity(0.92))
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.8)
-            }
-            .frame(maxWidth: .infinity)
-        }
-        .buttonStyle(SpringPressStyle())
-        .accessibilityLabel(title)
     }
 }
 

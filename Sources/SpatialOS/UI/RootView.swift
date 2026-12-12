@@ -62,6 +62,10 @@ struct RootView: View {
             SettingsView()
                 .presentationDetents([.medium, .large])
         }
+        .sheet(isPresented: $model.showWorkspaces) {
+            WorkspacesView()
+                .presentationDetents([.medium, .large])
+        }
     }
 }
 

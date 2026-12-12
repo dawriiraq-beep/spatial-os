@@ -214,6 +214,12 @@ final class SpatialWindow: Identifiable {
 
     var controls: [WindowControl] { content.controls }
 
+    /// The window's own (flat) pose — the pre-cinema pose while it is a cinema screen.
+    var restingPose: (position: SIMD3<Float>, orientation: simd_quatf, scale: Float) {
+        if let r = restorePose { return (r.0, r.1, r.2) }
+        return (targetPosition, targetOrientation, targetScale)
+    }
+
     func markBarDirty() { barRevision += 1 }
 
     // MARK: Cinema

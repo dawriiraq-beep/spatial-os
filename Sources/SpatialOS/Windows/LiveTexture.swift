@@ -31,6 +31,17 @@ enum MetalContext {
     static let library: MTLLibrary? = device?.makeDefaultLibrary()
 }
 
+/// Average colours (linear RGB) of a frame's left third, whole frame and right third — the IMAX world's
+/// ambilight walls follow them.
+struct AmbilightSample: Sendable, Equatable {
+    var left: SIMD3<Float>
+    var center: SIMD3<Float>
+    var right: SIMD3<Float>
+
+    static let dark = AmbilightSample(left: SIMD3<Float>(0.1, 0.1, 0.12), center: SIMD3<Float>(0.1, 0.1, 0.12),
+                                      right: SIMD3<Float>(0.1, 0.1, 0.12))
+}
+
 /// One frame waiting to be drawn into a drawable's texture by the upload worker.
 struct TextureUploadJob: @unchecked Sendable {
     let image: CIImage
@@ -67,9 +78,9 @@ final class TextureUploadWorker: @unchecked Sendable {
         }
     }
 
-    /// Draws `job` on the worker queue, then calls `completion` on the main actor with the average colour
+    /// Draws `job` on the worker queue, then calls `completion` on the main actor with the ambilight colours
     /// (when requested) once the GPU has finished writing the texture.
-    func upload(_ job: TextureUploadJob, completion: @escaping @MainActor @Sendable (SIMD3<Float>?) -> Void) {
+    func upload(_ job: TextureUploadJob, completion: @escaping @MainActor @Sendable (AmbilightSample?) -> Void) {
         queue.async { [self] in
             let average = self.render(job)
             Task { @MainActor in completion(average) }
@@ -78,7 +89,7 @@ final class TextureUploadWorker: @unchecked Sendable {
 
     /// Aspect-fits the image into the texture over a near-black background and flips it from CoreImage's
     /// bottom-left origin to the texture's top-left origin.
-    private func render(_ job: TextureUploadJob) -> SIMD3<Float>? {
+    private func render(_ job: TextureUploadJob) -> AmbilightSample? {
         guard let context, let commandQueue, let commandBuffer = commandQueue.makeCommandBuffer() else { return nil }
         let image = job.image
         let extent = image.extent
@@ -101,16 +112,27 @@ final class TextureUploadWorker: @unchecked Sendable {
         commandBuffer.waitUntilCompleted()
 
         guard job.measureAverage else { return nil }
-        return averageColor(of: image, context: context)
+        let third = extent.width / 3
+        let leftRect = CGRect(x: extent.minX, y: extent.minY, width: third, height: extent.height)
+        let rightRect = CGRect(x: extent.maxX - third, y: extent.minY, width: third, height: extent.height)
+        guard let center = averageColor(of: image, in: extent, context: context) else { return nil }
+        let left = averageColor(of: image, in: leftRect, context: context) ?? center
+        let right = averageColor(of: image, in: rightRect, context: context) ?? center
+        return AmbilightSample(left: left, center: center, right: right)
     }
 
-    private func averageColor(of image: CIImage, context: CIContext) -> SIMD3<Float>? {
+    private func averageColor(of image: CIImage, in rect: CGRect, context: CIContext) -> SIMD3<Float>? {
         let filter = CIFilter.areaAverage()
         filter.inputImage = image
-        filter.extent = image.extent
+        filter.extent = rect
         guard let output = filter.outputImage else { return nil }
+        // The 1×1 result sits at the region's origin; read it from the output's own extent.
+        let e = output.extent
+        let bounds = (e.isInfinite || e.isEmpty || !e.minX.isFinite || !e.minY.isFinite)
+            ? CGRect(x: 0, y: 0, width: 1, height: 1)
+            : CGRect(x: e.minX, y: e.minY, width: 1, height: 1)
         var pixel = [UInt8](repeating: 0, count: 4)
-        context.render(output, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+        context.render(output, toBitmap: &pixel, rowBytes: 4, bounds: bounds,
                        format: .RGBA8, colorSpace: colorSpace)
         let linear = { (v: UInt8) -> Float in powf(Float(v) / 255, 2.2) }
         return SIMD3<Float>(linear(pixel[0]), linear(pixel[1]), linear(pixel[2]))
@@ -128,8 +150,10 @@ final class LiveTexture {
     let pixelHeight: Int
     private let queue: TextureResource.DrawableQueue
     private(set) var framesPresented = 0
-    /// Average colour (linear) of the latest frames; drives ambient light spill in IMAX mode.
-    private(set) var averageColor = SIMD3<Float>(0.1, 0.1, 0.12)
+    /// Average colour (linear) of the latest frames.
+    var averageColor: SIMD3<Float> { ambilight.center }
+    /// Left / centre / right colours of the latest frames; drive the IMAX ambilight.
+    private(set) var ambilight = AmbilightSample.dark
     /// Latest frame for the vision assistant.
     private(set) var lastImage: CIImage?
     /// A frame is still being drawn on the worker; newer frames are dropped until it is presented.
@@ -187,7 +211,7 @@ final class LiveTexture {
             drawableBox.value.present()
             guard let self else { return }
             self.isUploading = false
-            if let average { self.averageColor = average }
+            if let average { self.ambilight = average }
         }
         return true
     }

@@ -97,6 +97,30 @@ void glassSurface(realitykit::surface_parameters params)
     float4 tex = float4(params.textures().custom().sample(kContentSampler, tuv));
     float3 texLinear = srgbToLinear(tex.rgb);
 
+    // Home View icon sprite (panel with corner radius < 0): only the artwork itself (round icon + label) is
+    // drawn, no frosted plate; hovering adds a glowing glass ring and halo around the icon circle. Sprite
+    // layout (HomeLayout): 220×280 px, circle Ø150 px centred at (110, 95) → in panel space (height = 1)
+    // centre (0, −0.1607), radius 0.2679.
+    if (isPanel && cp.z < -0.5f) {
+        float glow = clamp(cp.x, 0.0f, 1.0f);
+        float dist = length(p - float2(0.0f, -0.1607f));
+        float circleR = 0.2679f;
+        float outside = max(dist - circleR, 0.0f);
+        float halo = glow * exp(-outside * 26.0f) * smoothstep(circleR - 0.01f, circleR + 0.004f, dist);
+        float ringLine = glow * (1.0f - smoothstep(0.0f, 0.012f, abs(dist - circleR)));
+        float spec = glow * (1.0f - smoothstep(0.0f, 0.22f, length(p - float2(-0.08f, -0.30f)))) * 0.25f;
+        float alpha = clamp(tex.a + halo * 0.75f + ringLine * 0.6f, 0.0f, 1.0f) * panelOpacity;
+        float3 haloColor = float3(0.62f, 0.86f, 1.0f);
+        float3 emissive = texLinear * (1.0f + 0.30f * glow) + haloColor * (halo * 0.9f + ringLine * 1.4f) + float3(spec);
+        surface.set_base_color(half3(0.0h));
+        surface.set_emissive_color(half3(emissive));
+        surface.set_opacity(half(alpha));
+        surface.set_roughness(half(0.2h));
+        surface.set_metallic(half(0.0h));
+        surface.set_specular(half(0.5h));
+        return;
+    }
+
     if (isBar) {
         // Floating glass control bar: pill of frosted glass with the artwork on top.
         float grain = valueNoise(p * 90.0 + time * 0.03);

@@ -16,6 +16,7 @@ actor WorldMapStore {
 
     private var mapURL: URL { directory.appendingPathComponent("room.worldmap") }
     private var layoutURL: URL { directory.appendingPathComponent("layout.json") }
+    private var workspacesURL: URL { directory.appendingPathComponent("workspaces.json") }
 
     func saveMap(_ data: Data) throws {
         try data.write(to: mapURL, options: [.atomic, .completeFileProtection])
@@ -39,6 +40,21 @@ actor WorldMapStore {
         return try? JSONDecoder().decode(PersistedLayout.self, from: data)
     }
 
+    func saveWorkspaces(_ workspaces: [SpatialWorkspace]) throws {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let data = try encoder.encode(workspaces)
+        try data.write(to: workspacesURL, options: [.atomic, .completeFileProtection])
+    }
+
+    func loadWorkspaces() -> [SpatialWorkspace] {
+        guard let data = try? Data(contentsOf: workspacesURL) else { return [] }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return (try? decoder.decode([SpatialWorkspace].self, from: data)) ?? []
+    }
+
+    /// Clears the room map and the auto-saved layout. Named workspaces are viewer-relative and survive.
     func clear() {
         try? FileManager.default.removeItem(at: mapURL)
         try? FileManager.default.removeItem(at: layoutURL)

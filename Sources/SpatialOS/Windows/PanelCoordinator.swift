@@ -50,13 +50,12 @@ struct PanelContentState {
     var answer: AnswerCardState?
     var controlCenterEnabled: Bool
     var keyboard: KeyboardArtworkState?
-    var launcher: LauncherArtworkState?
     /// Window the keyboard is docked under (nil → free-floating).
     var keyboardPlacement: KeyboardPlacement?
 }
 
 /// Look-down mini dock + control center (VR / glasses), IPD calibration bar, assistant answer card,
-/// the 3D keyboard and the app launcher.
+/// the 3D keyboard and the visionOS Home View (curved icon grid).
 @MainActor
 final class PanelCoordinator {
     let controlCenter = SpatialPanel(id: "control-center", size: SIMD2<Float>(0.70, 0.45))
@@ -64,14 +63,14 @@ final class PanelCoordinator {
     let answer = SpatialPanel(id: "answer", size: SIMD2<Float>(0.8, 0.5))
 
     let keyboard = SpatialPanel(id: "keyboard", size: GlassKeyboardLayout.panelSize)
-    let launcher = SpatialPanel(id: "launcher", size: LauncherLayout.panelSize)
     let dock = SpatialPanel(id: "dock", size: DockLayout.panelSize)
+    /// visionOS Home View: 18 icon sprites + its glass tab / paging capsule.
+    let home = HomeView()
 
-    var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, launcher, dock] }
+    var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, dock] + home.panels }
 
     /// Set by the app: panels the user asked for explicitly (not look-down / timers).
     var wantsKeyboard = false
-    var wantsLauncher = false
     var controlCenterPinned = false
 
     /// Head pitch (sin) that reveals the mini dock: 25° down, hides again above 20°.
@@ -127,9 +126,7 @@ final class PanelCoordinator {
         }
         placeKeyboard(visible: wantsKeyboard && state.keyboard != nil, placement: state.keyboardPlacement,
                       fade: fade, dt: dt, viewer: viewer)
-        place(launcher, visible: wantsLauncher && state.launcher != nil, fade: fade, viewer: viewer) {
-            viewer.position + viewer.horizontalForward * 1.25 + SIMD3<Float>(0, -0.02, 0)
-        }
+        home.update(dt: dt, now: now, viewer: viewer)
         place(calibration, visible: now < calibrationUntil, fade: fade, viewer: viewer) {
             viewer.position + viewer.horizontalForward * 1.05 + SIMD3<Float>(0, -0.10, 0)
         }
@@ -175,11 +172,6 @@ final class PanelCoordinator {
                 PanelRenderer.texture(GlassKeyboardArtwork(state: k)).map {
                     ($0, GlassKeyboardLayout.buttons(kind: k.kind, shift: k.shift, returnLabel: k.returnLabel))
                 }
-            }
-        }
-        if let l = state.launcher, launcher.opacity > 0.02 || wantsLauncher {
-            refresh(launcher, key: "\(l)", now: now) {
-                PanelRenderer.texture(LauncherArtwork(state: l)).map { ($0, l.buttons) }
             }
         }
     }
