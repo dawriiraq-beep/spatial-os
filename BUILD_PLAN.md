@@ -103,6 +103,21 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] Input independence: touch (direct raycast per touch event), gaze ray and volume-button gaze click run on the main 120 Hz path regardless of camera hand tracking; in VR (camera off, so `AVCaptureEventInteraction` gets no events) `VolumeButtonObserver` detects volume presses via `AVAudioSession.outputVolume` KVO and restores the volume with a hidden `MPVolumeView`
 - [x] Build badge: "Build: #<commit count> · <short sha>" top-left (`CFBundleVersion` + `SOSGitCommit` injected by `build-ipa.yml` with full-history checkout)
 
+## Phase 13 — visionOS principles on iPhone: silent haptics, live passthrough, VR air hands, ornaments, Arabic launcher, gallery, 7 environments
+- [x] Silent micro-haptics: no interface sound anywhere (earcon synthesis and every pinch / dwell / window earcon removed); one `UIImpactFeedbackGenerator(style: .light)` click at intensity 0.65, kept `prepare()`d (re-prepared after every click and whenever a hand is visible)
+- [x] Instant live passthrough: nothing opaque under / over the AR view at 0 % (clear SwiftUI + ARView backgrounds, black only in VR / glasses); per-tick guard keeps AR camera mode + `.cameraFeed()` whenever ARKit owns the head pose; the Camera Control sliders' capture session is stopped for good (ARKit re-run) if it interrupts ARKit within 8 s of starting
+- [x] VR air hands: ARKit stays paused (gyro head pose untouched); `HandCameraFeed` (back camera 640×480 @ 15 fps, sensor-native, Vision `.up` in landscape-right) → hand pose; hand points become world rays via the camera FOV and the gyro head pose; hand ring + gaze reticle drawn in both eyes; click by air pinch, 1.2 s dwell or volume buttons (de-duplicated); ARKit restarts only after the feed released the camera
+- [x] Window ornaments: capsule 20 pt below each window — minimize · to top · voice search · search / address · back · forward · giant cinema · close (mirror / gallery have their own sets); white ⌟ resize handle at the bottom-right; minimize / restore from the launcher
+- [x] Ergonomics: windows, arcs and the launcher on the eye line (8° below eye level in the headset); dynamic distance scaling keeps a window's angular size when pushed away / pulled closer
+- [x] visionOS launcher (Arabic, right to left): glass plate with tabs التطبيقات · البيئات · النوافذ المفتوحة; apps ChatGPT, واتساب, تيك توك, إنستغرام, يوتيوب / المعرض, المتصفح, Claude, Gemini; "رتّب قدامي" + "إخفاء"; immersion ± on the environments tab; open windows + save / restore Spatial Workspaces on the windows tab
+- [x] Palm flip (open hand turned over < 1.2 s) → quick capsule: time, battery, immersion ±, VR on / off, launcher
+- [x] Gallery (المعرض): PhotosPicker handheld, in-window Photos library grid in VR; photos and videos on the giant curved screen with −10 s · play / pause · +10 s · speed · mute
+- [x] Voice search (SFSpeechRecognizer, Arabic or English by keyboard language) with live transcript and auto-submit; glass AR / EN keyboard under the active window
+- [x] Seven environments: your room (live camera), dark cinema (pure black, camera off), beach, sea sunrise, lake, starry night, luxury lounge (Metal); retired IMAX / clouds / neon shaders and the ambilight GPU readback removed
+- [x] PC pairing QR via `VNDetectBarcodesRequest` on live ARKit / VR-feed frames (no camera hand-off); AVFoundation scanner kept only when no camera stream exists
+- [x] Liquid Glass: lighter translucent frost, top-edge specular and a view-dependent highlight gliding over windows and panels
+- [x] Claude + Gemini web apps
+
 ## Verification status
 
 | Check | Result |
@@ -113,6 +128,7 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 | Phase 1–6 Swift files: `swiftc -parse` + `MirrorProtocol.swift` Swift 6 compile (done once, before the no-Swift-on-Linux rule) | pass |
 | Phase 7–8 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
 | Phase 10 Swift / Metal files | manual review (Swift 6 isolation, `@Sendable` boxes for cross-queue frames, imports) + bracket-balance check; compiled by `build-ipa.yml` |
+| Phase 13 Swift / Metal files | manual review (Swift 6 isolation, `@Sendable` Photos / capture / Vision callbacks, imports) + bracket-balance check; compiled by `build-ipa.yml` |
 | Phase 12 Swift files | manual review (Swift 6 isolation, Sendable captures in the Vision / snapshot / permission callbacks, imports); compiled by `build-ipa.yml` |
 | Phase 11 Swift / Metal files | manual review + bracket-balance check; 11A compiled green in `build-ipa.yml` (run 48958911863), 11B compiled by `build-ipa.yml` |
 | Swift files importing ARKit / RealityKit / Metal / VideoToolbox / Vision / SwiftUI | **not compiled** (no Xcode/macOS here); first full compile happens in the `build-ipa.yml` job |

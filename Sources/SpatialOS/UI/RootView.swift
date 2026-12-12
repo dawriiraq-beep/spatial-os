@@ -1,7 +1,9 @@
+import PhotosUI
 import SwiftUI
 
 struct RootView: View {
     @Environment(AppModel.self) private var model
+    @State private var pickedItem: PhotosPickerItem?
 
     var body: some View {
         @Bindable var model = model
@@ -20,6 +22,10 @@ struct RootView: View {
             if !model.glassesActive && !model.vrActive {
                 HUDView()
                 HandCursorOverlay(hands: model.hands)
+            }
+
+            if model.qrScanning && !model.vrActive {
+                QRScanOverlay()
             }
 
             if model.cameraAccessDenied || model.ar.cameraDenied {
@@ -76,6 +82,14 @@ struct RootView: View {
         .sheet(isPresented: $model.showWorkspaces) {
             WorkspacesView()
                 .presentationDetents([.medium, .large])
+        }
+        // Gallery (handheld): pick a photo or video; it opens on the giant curved screen.
+        .photosPicker(isPresented: $model.showPhotosPicker, selection: $pickedItem,
+                      matching: .any(of: [.images, .videos]), preferredItemEncoding: .current)
+        .onChange(of: pickedItem) { _, item in
+            guard let item else { return }
+            model.openPicked(item)
+            pickedItem = nil
         }
     }
 }

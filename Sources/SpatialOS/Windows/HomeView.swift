@@ -3,68 +3,144 @@ import RealityKit
 import simd
 import SwiftUI
 
-/// One round icon on the Home View.
+/// One round glass icon on the launcher.
 struct HomeItem: Equatable {
     enum Action: Equatable {
-        case app(String)
-        case world(Int)          // ImmersiveEnvironment.rawValue, −1 = real room (live camera)
-        case pcMirror
+        case app(WebService)
+        case gallery
+        case world(Int)          // ImmersiveEnvironment.rawValue, −1 = your room (live camera)
+        case window(UUID)
+        case workspace(UUID)
+        case saveWorkspace
     }
 
-    /// Texture cache key.
+    /// Texture cache key: includes everything the icon draws (title, symbol, dimming).
     let id: String
     let title: String
     let symbol: String
     let top: SIMD3<Double>
     let bottom: SIMD3<Double>
     let action: Action
+    /// Drawn faded (a minimized window).
+    var dimmed = false
 
     var buttonID: String {
         switch action {
-        case .app(let id): return "app:\(id)"
+        case .app(let service): return "app:\(service.rawValue)"
+        case .gallery: return "gallery"
         case .world(let raw): return "world:\(raw)"
-        case .pcMirror: return "mirror"
+        case .window(let id): return "win:\(id.uuidString)"
+        case .workspace(let id): return "ws:\(id.uuidString)"
+        case .saveWorkspace: return "ws-save"
         }
+    }
+
+    static func app(_ service: WebService) -> HomeItem {
+        let c = service.tint
+        return HomeItem(id: "app:\(service.rawValue)", title: service.arabicTitle, symbol: service.symbol,
+                        top: c + (SIMD3<Double>(repeating: 1) - c) * 0.30, bottom: c * 0.62, action: .app(service))
+    }
+
+    static let gallery = HomeItem(id: "gallery", title: "المعرض", symbol: "photo.on.rectangle.angled",
+                                  top: SIMD3<Double>(1.0, 0.78, 0.42), bottom: SIMD3<Double>(0.86, 0.30, 0.45),
+                                  action: .gallery)
+
+    static let saveWorkspace = HomeItem(id: "ws-save", title: "حفظ المساحة", symbol: "plus.square.on.square",
+                                        top: SIMD3<Double>(0.72, 0.80, 0.92), bottom: SIMD3<Double>(0.26, 0.32, 0.46),
+                                        action: .saveWorkspace)
+
+    @MainActor
+    static func window(_ w: SpatialWindow) -> HomeItem {
+        let symbol: String
+        var tint = SIMD3<Double>(0.45, 0.85, 0.85)
+        switch w.kind {
+        case .web(let service):
+            symbol = service.symbol
+            tint = service.tint
+        case .mirror:
+            symbol = "display"
+        case .media:
+            symbol = "photo.on.rectangle.angled"
+            tint = SIMD3<Double>(0.95, 0.55, 0.45)
+        }
+        let title = String(w.title.prefix(18))
+        return HomeItem(id: "win:\(w.id.uuidString)|\(title)|\(w.isMinimized)", title: title, symbol: symbol,
+                        top: tint + (SIMD3<Double>(repeating: 1) - tint) * 0.30, bottom: tint * 0.62,
+                        action: .window(w.id), dimmed: w.isMinimized)
+    }
+
+    static func workspace(_ ws: SpatialWorkspace) -> HomeItem {
+        HomeItem(id: "ws:\(ws.id.uuidString)|\(ws.name)", title: String(ws.name.prefix(18)), symbol: "square.stack.3d.up.fill",
+                 top: SIMD3<Double>(0.62, 0.70, 1.0), bottom: SIMD3<Double>(0.30, 0.25, 0.62), action: .workspace(ws.id))
     }
 }
 
 enum HomeTab: String, Equatable {
-    case apps, worlds
+    case apps, worlds, windows
 }
 
-/// Geometry of the curved Home View. Icon sprites are 220×280 px: a 150 px glossy circle centred at
-/// (110, 95) with the label under it — `glassSurface`'s sprite halo uses the same numbers.
+/// Geometry of the launcher: a frosted glass plate centred on the eye line with three tabs at the top
+/// (Apps · Environments · Open Windows, right to left), a 5 × 2 grid of round glass icons floating just in front
+/// of it, and two glass buttons at the bottom ("Arrange in front of me", "Hide"). Arabic UI: everything reads
+/// right to left (the first item is the right-most one).
 enum HomeLayout {
-    static let columns = 6
-    static let rows = 3
-    static var pageSize: Int { columns * rows }
+    static let columns = 5
+    static let rows = 2
+    static var slotCount: Int { columns * rows }
+
+    /// Icon sprites are 220×280 px: a 150 px glossy circle centred at (110, 95) with the label under it —
+    /// `glassSurface`'s sprite halo uses the same numbers.
     static let iconCanvas = CGSize(width: 220, height: 280)
-    static let iconSize = SIMD2<Float>(0.17, 0.17 * 280 / 220)
-    /// Arc radius around the eye position at opening (also the depth of the middle row).
-    static let radius: Float = 1.35
-    /// Spacing along the arc between columns, and between rows (metres).
-    static let columnSpacing: Float = 0.205
-    static let rowSpacing: Float = 0.235
-    /// Top and bottom rows sit a little closer: a gentle bowl around the user.
-    static let bowlDepth: Float = 0.035
-    /// How far a hovered icon floats toward the user, and how much it grows.
-    static let hoverLift: Float = 0.045
+    static let iconSize = SIMD2<Float>(0.15, 0.15 * 280 / 220)
+
+    static let plateCanvas = CGSize(width: 1040, height: 700)
+    static let plateSize = SIMD2<Float>(1.04, 0.70)
+    /// Distance in front of the viewer when it opens.
+    static let distance: Float = 1.25
+    /// Icons float this far in front of the plate; a hovered icon comes this much further and grows.
+    static let iconLift: Float = 0.022
+    static let hoverLift: Float = 0.04
     static let hoverGrow: Float = 0.12
 
-    static let barCanvas = CGSize(width: 1100, height: 120)
-    static let barSize = SIMD2<Float>(0.64, 0.64 * 120 / 1100)
+    /// Icon centre in plate fractions (x from the left, y from the top). Slot 0 is the right-most column.
+    static func iconCenter(slot: Int) -> SIMD2<Float> {
+        let col = slot % columns, row = slot / columns
+        let mid = Float(columns - 1) / 2
+        return SIMD2<Float>(0.5 + (mid - Float(col)) * 0.18, row == 0 ? 0.38 : 0.665)
+    }
 
-    static func barButtons() -> [PanelButton] {
-        func rect(_ x: CGFloat, _ w: CGFloat) -> CGRect {
-            CGRect(x: x / barCanvas.width, y: 0, width: w / barCanvas.width, height: 1)
+    struct TabSpec {
+        let tab: HomeTab
+        let title: String
+        let symbol: String
+        let rect: CGRect
+    }
+
+    /// Right to left: Apps, Environments, Open Windows.
+    static let tabs: [TabSpec] = [
+        TabSpec(tab: .apps, title: "التطبيقات", symbol: "square.grid.2x2.fill", rect: CGRect(x: 660, y: 20, width: 280, height: 84)),
+        TabSpec(tab: .worlds, title: "البيئات", symbol: "mountain.2.fill", rect: CGRect(x: 380, y: 20, width: 280, height: 84)),
+        TabSpec(tab: .windows, title: "النوافذ المفتوحة", symbol: "macwindow.on.rectangle", rect: CGRect(x: 100, y: 20, width: 280, height: 84))
+    ]
+
+    static let arrangeRect = CGRect(x: 690, y: 590, width: 290, height: 80)
+    static let hideRect = CGRect(x: 60, y: 590, width: 220, height: 80)
+    static let immersionMinusRect = CGRect(x: 380, y: 590, width: 80, height: 80)
+    static let immersionPlusRect = CGRect(x: 580, y: 590, width: 80, height: 80)
+
+    static func plateButtons(tab: HomeTab) -> [PanelButton] {
+        func normalized(_ r: CGRect) -> CGRect {
+            CGRect(x: r.minX / plateCanvas.width, y: r.minY / plateCanvas.height,
+                   width: r.width / plateCanvas.width, height: r.height / plateCanvas.height)
         }
-        return [
-            PanelButton(id: "tab-apps", rect: rect(20, 230)),
-            PanelButton(id: "tab-worlds", rect: rect(250, 230)),
-            PanelButton(id: "page-", rect: rect(540, 120)),
-            PanelButton(id: "page+", rect: rect(840, 120)),
-            PanelButton(id: "close", rect: rect(975, 115))
-        ]
+        var buttons = tabs.map { PanelButton(id: "tab-\($0.tab.rawValue)", rect: normalized($0.rect)) }
+        buttons.append(PanelButton(id: "arrange", rect: normalized(arrangeRect)))
+        buttons.append(PanelButton(id: "hide", rect: normalized(hideRect)))
+        if tab == .worlds {
+            buttons.append(PanelButton(id: "imm-", rect: normalized(immersionMinusRect)))
+            buttons.append(PanelButton(id: "imm+", rect: normalized(immersionPlusRect)))
+        }
+        return buttons
     }
 }
 
@@ -95,157 +171,188 @@ struct HomeIconArtwork: View {
                                       lineWidth: 2.5)
             }
             .frame(width: 150, height: 150)
+            .opacity(item.dimmed ? 0.5 : 1)
             .shadow(color: .black.opacity(0.35), radius: 8, y: 5)
             .position(x: 110, y: 95)
 
             Text(item.title)
-                .font(.system(size: 23, weight: .semibold, design: .rounded))
+                .font(.system(size: 25, weight: .semibold, design: .rounded))
                 .foregroundStyle(.white)
                 .lineLimit(1)
                 .minimumScaleFactor(0.55)
                 .shadow(color: .black.opacity(0.6), radius: 3, y: 1)
-                .frame(width: 210)
-                .position(x: 110, y: 206)
+                .frame(width: 214)
+                .position(x: 110, y: 208)
         }
         .frame(width: HomeLayout.iconCanvas.width, height: HomeLayout.iconCanvas.height)
     }
 }
 
-/// Glass capsule under the grid: Apps / Worlds tabs, page arrows + dots, close.
-struct HomeBarArtwork: View {
+/// The launcher's glass plate: tabs, the bottom buttons and (Environments tab) the immersion control. High-contrast
+/// white type on the frosted glass; the plate itself is the glass shader's panel mode.
+struct LauncherPlateArtwork: View {
     let tab: HomeTab
-    let page: Int
-    let pageCount: Int
     let highlight: String?
+    let immersionPercent: Int
+    /// Centred message where the first icon row would be (e.g. no open windows).
+    let hint: String?
 
     var body: some View {
-        let c = HomeLayout.barCanvas
+        let c = HomeLayout.plateCanvas
         ZStack {
-            segment("Apps", symbol: "square.grid.3x3.fill", selected: tab == .apps, hovered: highlight == "tab-apps")
-                .position(x: 135, y: c.height / 2)
-            segment("Worlds", symbol: "mountain.2.fill", selected: tab == .worlds, hovered: highlight == "tab-worlds")
-                .position(x: 365, y: c.height / 2)
-            arrow("chevron.left", enabled: page > 0, hovered: highlight == "page-")
-                .position(x: 600, y: c.height / 2)
-            HStack(spacing: 12) {
-                ForEach(0..<max(pageCount, 1), id: \.self) { i in
-                    Circle().fill(Color.white.opacity(i == page ? 0.95 : 0.3)).frame(width: 14, height: 14)
+            Capsule()
+                .fill(Color.white.opacity(0.10))
+                .overlay(Capsule().strokeBorder(Color.white.opacity(0.24), lineWidth: 1.5))
+                .frame(width: 856, height: 96)
+                .position(x: c.width / 2, y: 62)
+            ForEach(HomeLayout.tabs, id: \.title) { spec in
+                let selected = spec.tab == tab
+                let hovered = highlight == "tab-\(spec.tab.rawValue)"
+                HStack(spacing: 10) {
+                    Text(spec.title).font(.system(size: 29, weight: .semibold, design: .rounded))
+                    Image(systemName: spec.symbol).font(.system(size: 25, weight: .semibold))
                 }
+                .lineLimit(1)
+                .minimumScaleFactor(0.7)
+                .frame(width: spec.rect.width - 12, height: spec.rect.height - 12)
+                .background(Capsule().fill(Color.white.opacity(selected ? 0.34 : (hovered ? 0.18 : 0))))
+                .position(x: spec.rect.midX, y: spec.rect.midY)
             }
-            .position(x: 750, y: c.height / 2)
-            arrow("chevron.right", enabled: page < pageCount - 1, hovered: highlight == "page+")
-                .position(x: 900, y: c.height / 2)
-            Image(systemName: "xmark")
-                .font(.system(size: 34, weight: .bold))
-                .frame(width: 76, height: 76)
-                .background(Circle().fill(Color.white.opacity(highlight == "close" ? 0.38 : 0.18)))
-                .position(x: 1032, y: c.height / 2)
+
+            if let hint {
+                Text(hint)
+                    .font(.system(size: 30, weight: .medium, design: .rounded))
+                    .opacity(0.75)
+                    .position(x: c.width / 2, y: c.height * 0.38)
+            }
+
+            glassButton("رتّب قدامي", symbol: "rectangle.3.group", id: "arrange", rect: HomeLayout.arrangeRect)
+            glassButton("إخفاء", symbol: "eye.slash", id: "hide", rect: HomeLayout.hideRect)
+
+            if tab == .worlds {
+                round("minus", id: "imm-", rect: HomeLayout.immersionMinusRect)
+                VStack(spacing: 2) {
+                    Text("\(immersionPercent)%").font(.system(size: 30, weight: .bold, design: .rounded)).monospacedDigit()
+                    Text("الانغماس").font(.system(size: 17, weight: .medium, design: .rounded)).opacity(0.75)
+                }
+                .position(x: c.width / 2, y: HomeLayout.immersionMinusRect.midY)
+                round("plus", id: "imm+", rect: HomeLayout.immersionPlusRect)
+            }
         }
         .foregroundStyle(.white)
         .frame(width: c.width, height: c.height)
     }
 
-    private func segment(_ title: String, symbol: String, selected: Bool, hovered: Bool) -> some View {
+    private func glassButton(_ title: String, symbol: String, id: String, rect: CGRect) -> some View {
         HStack(spacing: 10) {
-            Image(systemName: symbol).font(.system(size: 28, weight: .semibold))
-            Text(title).font(.system(size: 32, weight: .semibold, design: .rounded))
+            Text(title).font(.system(size: 28, weight: .semibold, design: .rounded))
+            Image(systemName: symbol).font(.system(size: 25, weight: .semibold))
         }
-        .frame(width: 216, height: 82)
-        .background(Capsule().fill(Color.white.opacity(selected ? 0.34 : (hovered ? 0.18 : 0.0))))
+        .frame(width: rect.width, height: rect.height)
+        .background(Capsule().fill(Color.white.opacity(highlight == id ? 0.32 : 0.16)))
+        .overlay(Capsule().strokeBorder(Color.white.opacity(0.35), lineWidth: 1.2))
+        .position(x: rect.midX, y: rect.midY)
     }
 
-    private func arrow(_ symbol: String, enabled: Bool, hovered: Bool) -> some View {
+    private func round(_ symbol: String, id: String, rect: CGRect) -> some View {
         Image(systemName: symbol)
-            .font(.system(size: 36, weight: .bold))
-            .opacity(enabled ? 1 : 0.25)
-            .frame(width: 84, height: 84)
-            .background(Circle().fill(Color.white.opacity(hovered && enabled ? 0.24 : 0.0)))
+            .font(.system(size: 30, weight: .bold))
+            .frame(width: rect.width, height: rect.height)
+            .background(Circle().fill(Color.white.opacity(highlight == id ? 0.32 : 0.16)))
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1.2))
+            .position(x: rect.midX, y: rect.midY)
     }
 }
 
-/// visionOS-style Home View floating in the room: a curved grid of 3 rows of glossy round icons around the
-/// user (top / bottom rows slightly closer, like a bowl), each icon its own 3D sprite panel that floats
-/// toward you, grows and gains a glowing glass halo when the hand, gaze or finger is on it. Icons fade in with
-/// a staggered cascade; Apps / Worlds tabs and paging in the glass capsule underneath.
+/// visionOS-style launcher floating in the room: a frosted glass plate centred on the comfortable eye line with
+/// three tabs, a 5 × 2 grid of round glass icons hovering just in front of it (each its own 3D sprite panel that
+/// floats toward you, grows and gains a glowing halo under the hand, gaze or finger), and "Arrange in front of me"
+/// / "Hide" at the bottom. Icons fade in with a staggered cascade.
 @MainActor
 final class HomeView {
+    let plate = SpatialPanel(id: "home-plate", size: HomeLayout.plateSize)
     let icons: [SpatialPanel]
-    let bar = SpatialPanel(id: "home-bar", size: HomeLayout.barSize)
-    var panels: [SpatialPanel] { icons + [bar] }
+    var panels: [SpatialPanel] { [plate] + icons }
 
     private(set) var isOpen = false
     private(set) var tab: HomeTab = .apps
-    private(set) var page = 0
-    /// Bar button under the pointer (set by the app each frame).
-    var barHighlight: String?
+    /// Plate button under the pointer (set by the app each frame).
+    var plateHighlight: String?
+    /// Immersion shown on the Environments tab (set by the app).
+    var immersionPercent = 0
 
     let apps: [HomeItem]
     let worlds: [HomeItem]
+    /// Open Windows tab: open windows on the first row, "save" + saved workspaces on the second (set by the app).
+    private(set) var windowSlots: [HomeItem?] = Array(repeating: nil, count: HomeLayout.slotCount)
 
-    private var origin = SIMD3<Float>.zero
-    private var forward = SIMD3<Float>(0, 0, -1)
+    private var center = SIMD3<Float>.zero
+    private var facing = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     private var shownAt: CFTimeInterval = 0
     private var textures: [String: TextureResource] = [:]
     private var slotItems: [String?]
     private var appear: [Float]
-    private var barKey = ""
+    private var plateKey = ""
 
     init() {
-        // Every stored property is initialised before `self` is touched (the bar is configured last).
-        icons = (0..<HomeLayout.pageSize).map { slot in
+        icons = (0..<HomeLayout.slotCount).map { slot in
             let panel = SpatialPanel(id: "home-\(slot)", size: HomeLayout.iconSize)
             panel.cornerRadius = -1          // sprite mode in `glassSurface` (no frosted plate, hover halo)
             panel.minRenderInterval = 0
             return panel
         }
-        slotItems = Array(repeating: nil, count: HomeLayout.pageSize)
-        appear = Array(repeating: 0, count: HomeLayout.pageSize)
-
-        var appItems: [HomeItem] = DeviceAppCatalog.all.map { app in
-            let c = SIMD3<Double>(app.color[0], app.color[1], app.color[2])
-            let top = c + (SIMD3<Double>(repeating: 1) - c) * 0.28
-            return HomeItem(id: "app:\(app.id)", title: app.name, symbol: app.symbol, top: top, bottom: c * 0.72,
-                            action: .app(app.id))
-        }
-        appItems.append(HomeItem(id: "mirror", title: "PC Mirror", symbol: "display",
-                                 top: SIMD3<Double>(0.45, 0.85, 0.85), bottom: SIMD3<Double>(0.08, 0.45, 0.50),
-                                 action: .pcMirror))
-        apps = appItems
-
-        var worldItems: [HomeItem] = ImmersiveEnvironment.allCases.map { world in
-            let colors = world.previewColors
-            return HomeItem(id: "world:\(world.rawValue)", title: world.title, symbol: world.symbol,
-                            top: colors.top, bottom: colors.bottom, action: .world(world.rawValue))
-        }
-        worldItems.append(HomeItem(id: "world:-1", title: "Real Room", symbol: "camera.viewfinder",
-                                   top: SIMD3<Double>(0.75, 0.78, 0.82), bottom: SIMD3<Double>(0.25, 0.27, 0.30),
-                                   action: .world(-1)))
-        worlds = worldItems
-
-        bar.cornerRadius = 0.5
-        bar.minRenderInterval = 0.1
+        slotItems = Array(repeating: nil, count: HomeLayout.slotCount)
+        appear = Array(repeating: 0, count: HomeLayout.slotCount)
+        // Row 1: ChatGPT, WhatsApp, TikTok, Instagram, YouTube · Row 2: Gallery, Browser, Claude, Gemini.
+        let firstRow: [WebService] = [.chatgpt, .whatsapp, .tiktok, .instagram, .youtube]
+        apps = firstRow.map(HomeItem.app) + [HomeItem.gallery] + [WebService.browser, .claude, .gemini].map(HomeItem.app)
+        worlds = HomeView.makeWorldItems()
+        plate.cornerRadius = 0.09
+        plate.minRenderInterval = 0.08
     }
 
-    private var items: [HomeItem] { tab == .apps ? apps : worlds }
+    private static func makeWorldItems() -> [HomeItem] {
+        let room = HomeItem(id: "world:-1", title: "غرفتك", symbol: "camera.viewfinder",
+                            top: SIMD3<Double>(0.78, 0.80, 0.84), bottom: SIMD3<Double>(0.24, 0.26, 0.30),
+                            action: .world(-1))
+        return [room] + ImmersiveEnvironment.allCases.map { world in
+            let colors = world.previewColors
+            return HomeItem(id: "world:\(world.rawValue)", title: world.arabicTitle, symbol: world.symbol,
+                            top: colors.top, bottom: colors.bottom, action: .world(world.rawValue))
+        }
+    }
 
-    var pageCount: Int { max((items.count + HomeLayout.pageSize - 1) / HomeLayout.pageSize, 1) }
+    private var slots: [HomeItem?] {
+        switch tab {
+        case .apps: return Self.padded(apps)
+        case .worlds: return Self.padded(worlds)
+        case .windows: return windowSlots
+        }
+    }
 
-    private var pageItems: [HomeItem] {
-        let start = page * HomeLayout.pageSize
-        guard start < items.count else { return [] }
-        return Array(items[start..<min(start + HomeLayout.pageSize, items.count)])
+    private static func padded(_ items: [HomeItem]) -> [HomeItem?] {
+        (0..<HomeLayout.slotCount).map { $0 < items.count ? items[$0] : nil }
     }
 
     func item(forButton id: String) -> HomeItem? {
-        (apps + worlds).first { $0.buttonID == id }
+        (apps + worlds + windowSlots.compactMap { $0 }).first { $0.buttonID == id }
     }
 
-    // MARK: Open / close / paging
+    func setWindowSlots(_ slots: [HomeItem?]) {
+        let fitted = (0..<HomeLayout.slotCount).map { $0 < slots.count ? slots[$0] : nil }
+        guard fitted != windowSlots else { return }
+        windowSlots = fitted
+    }
 
-    func open(viewer: ViewerPose) {
+    // MARK: Open / close / tabs
+
+    /// Opens centred `HomeLayout.distance` in front of the viewer, at height `centerY` (the eye line), level.
+    func open(viewer: ViewerPose, centerY: Float) {
         isOpen = true
-        origin = viewer.position
-        forward = viewer.horizontalForward
+        var c = viewer.position + viewer.horizontalForward * HomeLayout.distance
+        c.y = centerY
+        center = c
+        facing = yawFacing(viewer.position - c)
         restartCascade()
     }
 
@@ -253,26 +360,9 @@ final class HomeView {
         isOpen = false
     }
 
-    func toggle(viewer: ViewerPose) {
-        if isOpen { close() } else { open(viewer: viewer) }
-    }
-
     func setTab(_ newTab: HomeTab) {
         guard newTab != tab else { return }
         tab = newTab
-        page = 0
-        restartCascade()
-    }
-
-    func nextPage() {
-        guard page < pageCount - 1 else { return }
-        page += 1
-        restartCascade()
-    }
-
-    func previousPage() {
-        guard page > 0 else { return }
-        page -= 1
         restartCascade()
     }
 
@@ -283,13 +373,33 @@ final class HomeView {
 
     // MARK: Frame update
 
-    func update(dt: Float, now: CFTimeInterval, viewer: ViewerPose) {
+    func update(dt: Float, now: CFTimeInterval) {
         let fadeK = smoothingFactor(rate: 10, dt: dt)
-        let current = pageItems
+        let current = slots
         var renderBudget = 3                 // SwiftUI icon renders per frame (cached afterwards)
-        let columns = HomeLayout.columns
-        let mid = Float(columns - 1) / 2
+        let normal = facing.act(SIMD3<Float>(0, 0, 1))
+        let right = facing.act(SIMD3<Float>(1, 0, 0))
+        let up = SIMD3<Float>(0, 1, 0)
 
+        // Glass plate.
+        plate.opacity += ((isOpen ? 1 : 0) - plate.opacity) * fadeK
+        if !isOpen && plate.opacity < 0.01 { plate.opacity = 0 }
+        plate.position = center
+        plate.orientation = facing
+        if isOpen || plate.opacity > 0.01 {
+            let highlight = plate.hoverGlow > 0.3 ? plateHighlight : nil
+            let hint: String? = (tab == .windows && windowSlots.prefix(HomeLayout.columns).allSatisfy { $0 == nil })
+                ? "لا توجد نوافذ مفتوحة" : nil
+            let key = "\(tab.rawValue)|\(highlight ?? "")|\(tab == .worlds ? immersionPercent : -1)|\(hint ?? "")"
+            if key != plateKey,
+               let texture = PanelRenderer.texture(LauncherPlateArtwork(tab: tab, highlight: highlight,
+                                                                        immersionPercent: immersionPercent, hint: hint)) {
+                plateKey = key
+                plate.setArtwork(texture, buttons: HomeLayout.plateButtons(tab: tab))
+            }
+        }
+
+        // Icons floating in front of the plate.
         for (slot, panel) in icons.enumerated() {
             let item = slot < current.count ? current[slot] : nil
             if let item, slotItems[slot] != item.id, isOpen {
@@ -297,48 +407,28 @@ final class HomeView {
                     assign(texture, item: item, to: panel, slot: slot)
                 } else if renderBudget > 0, let texture = PanelRenderer.texture(HomeIconArtwork(item: item)) {
                     renderBudget -= 1
+                    if textures.count > 80 { textures.removeAll() }
                     textures[item.id] = texture
                     assign(texture, item: item, to: panel, slot: slot)
                 }
             }
+            if item == nil { slotItems[slot] = nil }
             let ready = item != nil && slotItems[slot] == item?.id
-            let col = slot % columns, row = slot / columns
-            let delay = Double(abs(Float(col) - mid)) * 0.03 + Double(row) * 0.05
+            let col = slot % HomeLayout.columns, row = slot / HomeLayout.columns
+            let delay = Double(col) * 0.03 + Double(row) * 0.06
             let visible = isOpen && ready && now - shownAt >= delay
             appear[slot] += ((visible ? 1 : 0) - appear[slot]) * fadeK
             if !visible && appear[slot] < 0.01 { appear[slot] = 0 }
             panel.opacity = appear[slot]
 
-            // Place on the curved grid: columns along the arc, rows stacked, top / bottom rows nearer.
             let glow = panel.hoverGlow
-            let angle = -(Float(col) - mid) * HomeLayout.columnSpacing / HomeLayout.radius
-            let direction = simd_quatf(angle: angle, axis: SIMD3<Float>(0, 1, 0)).act(forward)
-            var distance = HomeLayout.radius - (row == 1 ? 0 : HomeLayout.bowlDepth) - glow * HomeLayout.hoverLift
-            distance += (1 - appear[slot]) * 0.25
-            var position = origin + direction * distance
-            position.y = origin.y - 0.02 + Float(1 - row) * HomeLayout.rowSpacing
-            panel.position = position
-            panel.orientation = faceRotation(from: position, toward: origin)
+            let f = HomeLayout.iconCenter(slot: slot)
+            let x = (f.x - 0.5) * HomeLayout.plateSize.x
+            let y = (0.5 - f.y) * HomeLayout.plateSize.y
+            let lift = HomeLayout.iconLift + glow * HomeLayout.hoverLift - (1 - appear[slot]) * 0.05
+            panel.position = center + right * x + up * y + normal * lift
+            panel.orientation = facing
             panel.scale = (0.85 + 0.15 * appear[slot]) * (1 + HomeLayout.hoverGrow * glow)
-        }
-
-        // Glass capsule under the grid.
-        let barTarget: Float = isOpen ? 1 : 0
-        bar.opacity += (barTarget - bar.opacity) * fadeK
-        if !isOpen && bar.opacity < 0.01 { bar.opacity = 0 }
-        var barPosition = origin + forward * (HomeLayout.radius - 0.06)
-        barPosition.y = origin.y - 0.02 - 1.5 * HomeLayout.rowSpacing - 0.09
-        bar.position = barPosition
-        bar.orientation = faceRotation(from: barPosition, toward: origin)
-        if isOpen || bar.opacity > 0.01 {
-            let highlight = bar.hoverGlow > 0.3 ? barHighlight : nil
-            let key = "\(tab.rawValue)|\(page)|\(pageCount)|\(highlight ?? "")"
-            if key != barKey,
-               let texture = PanelRenderer.texture(HomeBarArtwork(tab: tab, page: page, pageCount: pageCount,
-                                                                  highlight: highlight)) {
-                barKey = key
-                bar.setArtwork(texture, buttons: HomeLayout.barButtons())
-            }
         }
     }
 

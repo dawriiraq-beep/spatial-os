@@ -4,18 +4,17 @@
 using namespace metal;
 
 // ---------------------------------------------------------------------------
-// Immersive 360° worlds, rendered on an inside-out sphere that follows the viewer. The sphere entity is
+// Immersive 360° environments, rendered on an inside-out sphere that follows the viewer. The sphere entity is
 // yawed so its −Z (the world's "front": the sun, the lake, the screen) faces where the viewer looked when the
 // world appeared.
 //
 // custom_parameter():
-//   x, y, z = IMAX ambilight: left / centre / right screen colours, each packed as a 24-bit integer
-//             (r | g << 8 | b << 16, linear 0…255) — unused by the other worlds
-//   w       = worldID * 2 + immersion   (immersion 0…1)
+//   x, y, z = unused
+//   w       = environmentID * 2 + immersion   (immersion 0…1)
 //
-// World ids (ImmersiveEnvironment.rawValue):
-//   0 Alpine Lake Dawn · 1 Desert Night Stars · 2 Above the Clouds · 3 Tropical Lagoon · 4 IMAX Theater ·
-//   5 Rainy Neon Loft
+// Environment ids (ImmersiveEnvironment.rawValue; 2, 4, 5 are retired and never sent):
+//   0 Lake (alpine dawn) · 1 Starry Night · 3 Beach · 6 Dark Cinema (pure black) · 7 Sea Sunrise ·
+//   8 Luxury Lounge
 //
 // Progressive immersion: the world opens as a soft-edged portal in front that widens with the dial and wraps
 // all the way around at 100 %.
@@ -71,11 +70,6 @@ static inline float angleBetween(float a, float b) {
     return min(d, 6.2831853f - d);
 }
 
-static inline float3 unpackColor(float v) {
-    uint u = uint(max(v, 0.0f) + 0.5f);
-    return float3(float(u & 255u), float((u >> 8) & 255u), float((u >> 16) & 255u)) / 255.0f;
-}
-
 /// Twinkling star layer: `scale` cells per radian-ish, `density` = fraction of empty cells.
 static inline float starLayer(float3 d, float scale, float density, float t) {
     float3 g = d * scale;
@@ -90,7 +84,7 @@ static inline float3 sunDirection(float azimuthRad, float elevation) {
     return normalize(float3(sin(azimuthRad) * cos(elevation), sin(elevation), -cos(azimuthRad) * cos(elevation)));
 }
 
-// ----- 0: Alpine Lake Dawn ----------------------------------------------------------------------------------
+// ----- 0: Lake (alpine dawn) ----------------------------------------------------------------------------------
 
 static inline float3 dawnSky(float3 d, float3 sunDir) {
     float h = clamp(d.y, -0.1f, 1.0f);
@@ -163,7 +157,7 @@ static inline float3 alpineDawn(float3 d, float t) {
     return col;
 }
 
-// ----- 1: Desert Night Stars --------------------------------------------------------------------------------
+// ----- 1: Starry Night (desert under the Milky Way) --------------------------------------------------------------------------------
 
 static inline float3 desertNight(float3 d, float t) {
     float az = azimuth(d);
@@ -234,52 +228,8 @@ static inline float3 desertNight(float3 d, float t) {
     return col;
 }
 
-// ----- 2: Above the Clouds ----------------------------------------------------------------------------------
-
-static inline float3 aboveClouds(float3 d, float t) {
-    float3 sunDir = sunDirection(0.35f, 0.13f);
-    float h = d.y;
-    float3 col = mix(float3(1.00f, 0.72f, 0.42f), float3(0.30f, 0.48f, 0.85f), ss(0.0f, 0.35f, h));
-    col = mix(col, float3(0.10f, 0.22f, 0.55f), ss(0.30f, 0.95f, h));
-    float s = max(dot(d, sunDir), 0.0f);
-    col += float3(1.0f, 0.68f, 0.35f) * pow(s, 5.0f) * 0.6f;
-    col += float3(1.0f, 0.90f, 0.70f) * pow(s, 90.0f) * 1.2f;
-    col += float3(1.0f, 0.97f, 0.90f) * ss(0.9991f, 0.9996f, s) * 7.0f;
-
-    // God rays fanning out from the sun.
-    float3 u = normalize(cross(sunDir, float3(0.0f, 1.0f, 0.0f)));
-    float3 v = cross(u, sunDir);
-    float a = atan2(dot(d, v), dot(d, u));
-    float rays = ss(0.35f, 0.75f, vnoise(ring(a) * 6.0f + t * 0.03f));
-    col += float3(1.0f, 0.80f, 0.55f) * pow(s, 3.0f) * rays * 0.35f;
-
-    if (h > 0.02f) {
-        // High cirrus streaks.
-        float2 q = d.xz / (h + 0.3f);
-        float c = fbm4(float2(q.x * 1.2f, q.y * 3.5f) + t * 0.004f);
-        float cirrus = ss(0.52f, 0.85f, c) * ss(0.02f, 0.2f, h);
-        col = mix(col, mix(float3(1.0f, 0.86f, 0.75f), float3(1.0f, 0.75f, 0.55f), pow(s, 2.0f)), cirrus * 0.55f);
-    }
-    if (h < 0.035f) {
-        // The golden sea of clouds, drifting slowly.
-        float2 p = d.xz / max(0.04f - h, 0.008f) * 0.22f + float2(t * 0.010f, t * 0.004f);
-        float c = fbm4(p);
-        float density = ss(0.30f, 0.72f, c);
-        float detail = vnoise(p * 3.1f);
-        float lit = clamp(c * 1.2f + detail * 0.3f, 0.0f, 1.0f);
-        float3 shadowCol = float3(0.52f, 0.47f, 0.68f);
-        float3 litCol = float3(1.0f, 0.86f, 0.62f);
-        float3 sea = mix(float3(0.42f, 0.40f, 0.60f), mix(shadowCol, litCol, lit), density);
-        float3 mirror = normalize(float3(d.x, -d.y, d.z));
-        sea += float3(1.0f, 0.72f, 0.42f) * pow(max(dot(mirror, sunDir), 0.0f), 10.0f) * 0.45f * density;
-        // Horizon haze blends the cloud sea into the sky.
-        float haze = exp(-max(0.035f - h, 0.0f) * 10.0f);
-        col = mix(sea, col, haze * ss(-0.02f, 0.035f, h));
-    }
-    return col;
-}
-
-// ----- 3: Tropical Lagoon -----------------------------------------------------------------------------------
+// ----- 3: Beach ------------------------------------------------------------------------------------------------
+// Standing on warm sand at the water's edge: the sea and its surf in front, a palm grove behind.
 
 static inline float3 lagoonSky(float3 d, float3 sunDir) {
     float3 col = mix(float3(0.62f, 0.83f, 0.96f), float3(0.16f, 0.43f, 0.88f), ss(0.0f, 0.7f, d.y));
@@ -289,193 +239,173 @@ static inline float3 lagoonSky(float3 d, float3 sunDir) {
     return col;
 }
 
-static inline float3 tropicalLagoon(float3 d, float t) {
-    float3 sunDir = sunDirection(-0.6f, 0.95f);
+static inline float3 beachDay(float3 d, float t) {
+    float3 sunDir = sunDirection(0.5f, 0.75f);
     float az = azimuth(d);
     float2 cs = ring(az);
+    float back = ss(1.9f, 2.4f, fabs(az));                 // 0 = the sea side, 1 = the grove behind
     float3 col;
     if (d.y >= 0.0f) {
         col = lagoonSky(d, sunDir);
-        // Puffy cumulus sitting on the horizon.
         if (d.y < 0.4f) {
             float c = fbm4(cs * 2.6f + float2(d.y * 5.0f, -d.y * 3.0f) + float2(t * 0.004f, 0.0f));
-            float cloud = ss(0.52f, 0.78f, c) * ss(0.0f, 0.05f, d.y) * ss(0.38f, 0.1f, d.y);
-            float3 cloudCol = mix(float3(0.78f, 0.82f, 0.88f), float3(1.0f), ss(0.0f, 0.2f, d.y));
-            col = mix(col, cloudCol, cloud);
+            float cloud = ss(0.55f, 0.80f, c) * ss(0.0f, 0.05f, d.y) * ss(0.38f, 0.1f, d.y);
+            col = mix(col, mix(float3(0.80f, 0.84f, 0.90f), float3(1.0f), ss(0.0f, 0.2f, d.y)), cloud);
         }
-        // Three green islands with white beaches.
-        float island = 0.0f;
-        island = max(island, 0.040f * exp(-pow(angleBetween(az, 0.55f) / 0.22f, 2.0f)));
-        island = max(island, 0.026f * exp(-pow(angleBetween(az, -1.9f) / 0.30f, 2.0f)));
-        island = max(island, 0.018f * exp(-pow(angleBetween(az, 2.6f) / 0.18f, 2.0f)));
-        island *= 0.8f + 0.2f * vnoise(cs * 40.0f);
-        if (d.y < island) {
-            col = mix(float3(0.06f, 0.24f, 0.12f), float3(0.16f, 0.42f, 0.20f), vnoise(cs * 90.0f + d.y * 200.0f));
-            if (d.y < 0.0025f) col = float3(0.95f, 0.90f, 0.76f);
+        // Palm grove and dunes behind the beach.
+        float grove = (0.035f + 0.05f * vnoise(cs * 18.0f) + 0.03f * vnoise(cs * 55.0f)) * back;
+        if (d.y < grove) {
+            float leaf = vnoise(cs * 120.0f + d.y * 300.0f);
+            col = mix(float3(0.05f, 0.20f, 0.09f), float3(0.16f, 0.40f, 0.16f), leaf);
+        }
+        // Sea haze on the horizon in front.
+        col = mix(col, float3(0.75f, 0.88f, 0.95f), exp(-d.y * 40.0f) * 0.35f * (1.0f - back));
+    } else {
+        float2 p = d.xz / max(-d.y, 0.002f);
+        float ahead = -p.y;                                    // metres toward the sea on the floor plane
+        float swash = 3.2f + 0.45f * sin(t * 0.55f + p.x * 0.18f) + 0.25f * sin(t * 0.9f + p.x * 0.41f + 1.7f);
+        float shore = swash + 40.0f * back;                    // no sea behind the viewer
+        float3 sand = mix(float3(0.88f, 0.80f, 0.62f), float3(0.96f, 0.90f, 0.74f), vnoise(p * 2.3f));
+        sand *= 0.92f + 0.08f * vnoise(p * 9.0f);
+        if (ahead < shore) {
+            float wet = ss(shore - 1.4f, shore, ahead);
+            col = mix(sand, sand * float3(0.70f, 0.68f, 0.62f), wet);
+            col += float3(1.0f) * exp(-fabs(ahead - shore) * 7.0f) * 0.55f;           // foam edge
+        } else {
+            float dist = ahead - shore;
+            float shallow = exp(-dist * 0.08f);
+            float3 base = mix(float3(0.02f, 0.26f, 0.50f), float3(0.20f, 0.82f, 0.78f), shallow);
+            // Caustics dancing on the sandy bottom.
+            float c1 = vnoise(p * 1.3f + float2(t * 0.35f, t * 0.21f));
+            float c2 = vnoise(p * 1.47f - float2(t * 0.29f, -t * 0.33f) + 5.3f);
+            base += float3(0.9f, 1.0f, 0.95f) * pow(1.0f - fabs(c1 - c2), 8.0f) * shallow * 0.45f;
+            // Small waves: reflected sky with Fresnel, sun glitter, white surf lines rolling in.
+            float2 wn = float2(vnoise(p * 0.7f + t * 0.4f), vnoise(p * 0.77f - t * 0.37f + 3.7f)) - 0.5f;
+            float3 r = normalize(float3(d.x + wn.x * 0.08f, -d.y, d.z + wn.y * 0.08f));
+            float fresnel = 0.02f + 0.98f * pow(1.0f + d.y, 5.0f);
+            col = mix(base, lagoonSky(r, sunDir), clamp(fresnel, 0.0f, 0.9f));
+            float glitter = pow(max(dot(r, sunDir), 0.0f), 400.0f) * step(0.6f, vnoise(p * 6.0f + t));
+            col += float3(1.0f, 0.98f, 0.9f) * glitter * 4.0f;
+            float surf = ss(0.75f, 0.95f, sin(dist * 1.6f - t * 1.4f + vnoise(p * 0.5f) * 2.0f)) * exp(-dist * 0.25f);
+            col = mix(col, float3(0.95f, 0.97f, 1.0f), surf * 0.55f);
+        }
+    }
+    return col;
+}
+
+// ----- 7: Sea Sunrise -------------------------------------------------------------------------------------------
+// Open sea all around, the sun just clearing the horizon in front, a glittering golden path toward you.
+
+static inline float3 sunriseSky(float3 d, float3 sunDir) {
+    float h = clamp(d.y, -0.05f, 1.0f);
+    float3 col = mix(float3(1.00f, 0.55f, 0.28f), float3(0.95f, 0.62f, 0.55f), ss(0.0f, 0.12f, h));
+    col = mix(col, float3(0.12f, 0.22f, 0.48f), ss(0.10f, 0.70f, h));
+    float2 flatD = float2(d.x, d.z) + float2(1e-4f, 0.0f);
+    float2 flatSun = float2(sunDir.x, sunDir.z) + float2(1e-4f, 0.0f);
+    float toward = 0.5f + 0.5f * dot(normalize(flatD), normalize(flatSun));
+    col = mix(col * float3(0.55f, 0.60f, 0.85f), col, toward * 0.6f + 0.4f);   // cooler sky away from the sun
+    float s = max(dot(d, sunDir), 0.0f);
+    col += float3(1.0f, 0.55f, 0.25f) * pow(s, 8.0f) * 0.7f;
+    col += float3(1.0f, 0.85f, 0.6f) * pow(s, 90.0f) * 1.2f;
+    col += float3(1.0f, 0.95f, 0.85f) * ss(0.9990f, 0.9995f, s) * 7.0f;
+    return col;
+}
+
+static inline float3 seaSunrise(float3 d, float t) {
+    float3 sunDir = sunDirection(0.0f, 0.05f);
+    float3 col;
+    if (d.y >= 0.0f) {
+        col = sunriseSky(d, sunDir);
+        if (d.y > 0.015f) {
+            // Thin clouds lit orange from below.
+            float c = fbm4(d.xz / (d.y + 0.18f) * 1.1f + float2(t * 0.006f, 0.0f));
+            float cloud = ss(0.56f, 0.82f, c) * ss(0.015f, 0.12f, d.y);
+            float lit = pow(max(dot(d, sunDir), 0.0f), 3.0f);
+            col = mix(col, mix(float3(0.55f, 0.35f, 0.45f), float3(1.0f, 0.62f, 0.38f), lit), cloud * 0.8f);
         }
     } else {
         float2 p = d.xz / max(-d.y, 0.002f);
         float dist = length(p);
-        float shallow = exp(-dist * 0.06f);
-        float3 deep = float3(0.03f, 0.30f, 0.55f);
-        float3 turquoise = float3(0.22f, 0.85f, 0.78f);
-        float3 sand = float3(0.86f, 0.80f, 0.62f);
-        float3 base = mix(deep, mix(turquoise, sand, 0.35f * exp(-dist * 0.25f)), shallow);
-        // Caustics dancing on the sandy bottom.
-        float c1 = vnoise(p * 1.3f + float2(t * 0.35f, t * 0.21f));
-        float c2 = vnoise(p * 1.47f - float2(t * 0.29f, -t * 0.33f) + 5.3f);
-        float caustic = pow(1.0f - fabs(c1 - c2), 8.0f) * shallow * 0.55f;
-        // Small waves: reflected sky with Fresnel, and sun glitter.
-        float2 wn = float2(vnoise(p * 0.7f + t * 0.4f), vnoise(p * 0.77f - t * 0.37f + 3.7f)) - 0.5f;
-        float3 r = normalize(float3(d.x + wn.x * 0.08f, -d.y, d.z + wn.y * 0.08f));
-        float3 refl = lagoonSky(r, sunDir);
+        float2 w = float2(vnoise(p * 0.55f + float2(t * 0.30f, t * 0.12f)),
+                          vnoise(p * 1.1f - float2(t * 0.22f, -t * 0.27f))) - 0.5f;
+        float3 r = normalize(float3(d.x + w.x * 0.06f, -d.y, d.z + w.y * 0.06f));
         float fresnel = 0.02f + 0.98f * pow(1.0f + d.y, 5.0f);
-        col = mix(base + caustic * float3(0.9f, 1.0f, 0.95f), refl, clamp(fresnel, 0.0f, 0.9f));
-        float glitter = pow(max(dot(r, sunDir), 0.0f), 400.0f) * step(0.6f, vnoise(p * 6.0f + t));
-        col += float3(1.0f, 0.98f, 0.9f) * glitter * 4.0f;
-        // Turquoise glow toward the horizon.
-        col = mix(col, float3(0.55f, 0.85f, 0.92f), exp(dist * -0.004f) * exp(d.y * 30.0f) * 0.25f);
+        col = mix(float3(0.04f, 0.07f, 0.13f), sunriseSky(r, sunDir), clamp(fresnel * 0.85f + 0.2f, 0.0f, 0.95f));
+        // Glittering sun path toward the viewer.
+        float path = pow(max(dot(r, sunDir), 0.0f), 60.0f);
+        float sparkle = step(0.62f, vnoise(p * 5.0f + float2(t * 1.3f, -t * 0.9f)));
+        col += float3(1.0f, 0.72f, 0.42f) * path * (0.6f + 2.4f * sparkle) * exp(-dist * 0.004f);
+        col = mix(col, float3(1.0f, 0.62f, 0.40f), exp(d.y * 45.0f) * 0.25f);      // horizon glow on the water
     }
     return col;
 }
 
-// ----- 4: IMAX Theater with ambilight -------------------------------------------------------------------------
+// ----- 8: Luxury Lounge ------------------------------------------------------------------------------------------
+// A warm penthouse lounge: walnut panels with brass seams and sconces, a cove-lit ceiling with a chandelier,
+// polished marble floor with a rug, and a panoramic window onto the city at night in front.
 
-static inline float3 imaxTheater(float3 d, float3 packed, float t) {
-    float3 L = unpackColor(packed.x);
-    float3 C = unpackColor(packed.y);
-    float3 R = unpackColor(packed.z);
-    float3 col = float3(0.006f, 0.006f, 0.009f);
-    float ahead = max(-d.z, 0.0f);
-    float az = azimuth(d);
-
-    // Acoustic wall panels.
-    float strip = 0.5f + 0.5f * sin(az * 46.0f);
-    col += float3(0.012f, 0.010f, 0.014f) * strip * ss(-0.2f, 0.3f, d.y);
-    // Ceiling coffers.
-    if (d.y > 0.2f) {
-        float2 q = d.xz / d.y * 1.4f;
-        float grid = max(ss(0.46f, 0.5f, fabs(fract(q.x) - 0.5f)), ss(0.46f, 0.5f, fabs(fract(q.y) - 0.5f)));
-        col += float3(0.010f, 0.010f, 0.013f) * grid;
-    }
-    // Stadium seating catching the screen light, and warm aisle step lights.
-    if (d.y < -0.02f) {
-        float2 p = d.xz / -d.y;
-        float rows = 0.5f + 0.5f * cos(p.y * 3.1f);
-        float seats = 0.5f + 0.5f * cos(p.x * 2.2f);
-        float fall = exp(-length(p) * 0.18f);
-        col += float3(0.020f, 0.012f, 0.014f) * rows * (0.4f + 0.6f * seats) * fall;
-        col += C * 0.20f * pow(ahead, 3.0f) * rows * fall;
-        float aisle = exp(-pow((fabs(p.x) - 2.6f) * 7.0f, 2.0f)) * step(0.82f, fract(p.y * 1.5f));
-        col += float3(1.0f, 0.55f, 0.22f) * aisle * fall * 0.7f;
-    }
-    // Ambilight: the left / right walls glow with the left / right of the picture, the centre floods the
-    // ceiling and floor in front.
-    float wallL = ss(0.1f, -0.85f, d.x);
-    float wallR = ss(-0.1f, 0.85f, d.x);
-    float height = 0.4f + 0.6f * ss(-0.3f, 0.5f, d.y);
-    col += (L * wallL + R * wallR) * (0.16f + 0.55f * ahead) * height * 0.55f;
-    col += C * (0.32f * pow(ahead, 3.0f) + 0.04f) * (0.35f + 0.65f * ss(-0.3f, 0.6f, d.y));
-    // Projector beam behind and above, with drifting dust.
-    float beam = ss(0.35f, 0.0f, length(d.xy - float2(0.0f, 0.45f))) * step(0.0f, d.z);
-    col += float3(0.08f, 0.08f, 0.10f) * beam * (0.5f + 0.5f * vnoise(d.xz * 40.0f + t * 0.3f)) * 0.25f;
-    // Green exit signs low on both side walls.
-    float3 exitL = sunDirection(-1.9f, 0.04f), exitR = sunDirection(1.9f, 0.04f);
-    float exits = pow(max(dot(d, exitL), 0.0f), 3000.0f) + pow(max(dot(d, exitR), 0.0f), 3000.0f);
-    col += float3(0.1f, 0.85f, 0.35f) * exits * 1.5f;
-    return col;
-}
-
-// ----- 5: Rainy Neon Loft (night balcony over the city) ------------------------------------------------------
-
-static inline float3 rainyNeon(float3 d, float t) {
-    float az = azimuth(d);
-    float2 cs = ring(az);
-    float front = ss(1.95f, 1.35f, fabs(az));          // 1 = open balcony side, 0 = loft interior behind
-
-    // Night sky with low clouds lit magenta by the city.
-    float3 sky = mix(float3(0.20f, 0.07f, 0.20f), float3(0.025f, 0.02f, 0.055f), ss(0.0f, 0.45f, d.y));
-    if (d.y > 0.0f) {
-        float c = fbm4(d.xz / (d.y + 0.2f) * 1.2f + float2(t * 0.012f, t * 0.004f));
-        sky += float3(0.28f, 0.10f, 0.26f) * ss(0.45f, 0.8f, c) * exp(-d.y * 3.0f);
-    }
-    float3 col = sky;
-
-    // Far skyline: many small buildings with lit windows.
-    float b = floor(az * 12.0f);
-    float hFar = 0.02f + 0.10f * h11(b * 3.7f + 1.0f);
+static inline float3 cityNight(float3 d, float az, float t) {
+    float3 col = mix(float3(0.10f, 0.08f, 0.16f), float3(0.02f, 0.025f, 0.06f), ss(0.0f, 0.45f, d.y));
+    float b = floor(az * 14.0f);
+    float hFar = 0.03f + 0.12f * h11(b * 3.7f + 1.0f);
     if (d.y < hFar) {
-        col = float3(0.018f, 0.018f, 0.032f);
-        float2 cell = floor(float2(az * 72.0f, d.y * 90.0f));
-        float2 f = fract(float2(az * 72.0f, d.y * 90.0f));
-        float lit = step(0.62f, h21(cell)) * step(0.25f, f.x) * step(f.x, 0.75f) * step(0.3f, f.y) * step(f.y, 0.7f);
-        float3 warm = mix(float3(1.0f, 0.72f, 0.38f), float3(0.55f, 0.75f, 1.0f), step(0.7f, h21(cell + 7.0f)));
-        col += warm * lit * 0.55f;
+        col = float3(0.02f, 0.02f, 0.035f);
+        float2 g = float2(az * 80.0f, d.y * 100.0f);
+        float2 cell = floor(g);
+        float2 f = fract(g);
+        float lit = step(0.6f, h21(cell)) * step(0.25f, f.x) * step(f.x, 0.75f) * step(0.3f, f.y) * step(f.y, 0.7f);
+        float3 warm = mix(float3(1.0f, 0.75f, 0.42f), float3(0.6f, 0.78f, 1.0f), step(0.72f, h21(cell + 7.0f)));
+        col += warm * lit * (0.45f + 0.15f * sin(t * 0.5f + h21(cell) * 30.0f));
     }
-    // Near towers with neon signs.
-    float bn = floor(az * 5.0f);
-    float hNear = 0.06f + 0.22f * h11(bn * 1.3f + 5.0f);
-    float fx = fract(az * 5.0f);
-    bool tower = h11(bn * 9.1f) > 0.35f && fx > 0.12f && fx < 0.88f;
-    if (tower && d.y < hNear) {
-        col = float3(0.010f, 0.010f, 0.020f);
-        float2 cell = floor(float2(az * 40.0f, d.y * 55.0f));
-        float2 f = fract(float2(az * 40.0f, d.y * 55.0f));
-        float lit = step(0.7f, h21(cell + 3.0f)) * step(0.2f, f.x) * step(f.x, 0.8f) * step(0.25f, f.y) * step(f.y, 0.75f);
-        col += float3(1.0f, 0.78f, 0.5f) * lit * 0.45f;
-    }
-    // Neon: a vertical sign on some near towers, glowing pink or cyan, flickering now and then.
-    float signOn = step(0.5f, h11(bn * 7.1f)) * (tower ? 1.0f : 0.0f);
-    float3 neon = mix(float3(1.0f, 0.18f, 0.65f), float3(0.15f, 0.95f, 1.0f), step(0.5f, h11(bn * 2.9f)));
-    float flicker = 0.85f + 0.15f * sin(t * (14.0f + 10.0f * h11(bn))) * step(0.08f, fract(t * 0.13f + h11(bn * 4.0f)));
-    float2 sq = float2((fx - 0.33f) * 1.26f, d.y - (hNear - 0.07f));
-    float2 sz = float2(0.012f, 0.05f);
-    float2 e = max(fabs(sq) - sz, 0.0f);
-    float signDist = length(e);
-    col += neon * signOn * flicker * (ss(0.003f, 0.0f, signDist) * 1.6f + exp(-signDist * 45.0f) * 0.35f);
-    // Neon haze over the street canyon.
-    col += float3(0.30f, 0.08f, 0.28f) * exp(-fabs(d.y + 0.05f) * 10.0f) * 0.35f * front;
+    col += float3(0.35f, 0.18f, 0.10f) * exp(-fabs(d.y) * 14.0f) * 0.35f;      // city glow on the horizon
+    return col;
+}
 
-    // Balcony: top rail, balusters and wet tiles reflecting the neon.
-    float railTop = -0.30f;
-    if (d.y < railTop + 0.006f && d.y > railTop - 0.006f) {
-        col = mix(col, float3(0.05f, 0.05f, 0.07f) + neon * 0.15f, front);
+static inline float3 luxuryLounge(float3 d, float t) {
+    float az = azimuth(d);
+    float windowSide = ss(1.25f, 0.95f, fabs(az));         // 1 = the panoramic window wall in front
+    // Walnut panels with brass seams and warm sconces.
+    float3 wall = float3(0.16f, 0.09f, 0.055f) * (0.75f + 0.25f * vnoise(float2(az * 40.0f, d.y * 6.0f)));
+    float seam = ss(0.46f, 0.5f, fabs(fract(az * 6.0f) - 0.5f));
+    wall = mix(wall, float3(0.55f, 0.40f, 0.18f), seam * 0.6f);
+    float sconce = exp(-pow((fract(az * 3.0f) - 0.5f) * 9.0f, 2.0f)) * exp(-pow((d.y - 0.10f) * 9.0f, 2.0f));
+    wall += float3(1.0f, 0.70f, 0.38f) * sconce * 0.6f;
+    float3 col = wall;
+    // Panoramic window between slim mullions, with a faint reflection of the room on the glass.
+    if (windowSide > 0.001f && d.y > -0.18f && d.y < 0.42f) {
+        float3 view = cityNight(d, az, t);
+        float mullion = ss(0.47f, 0.5f, fabs(fract(az * 4.0f) - 0.5f));
+        view = mix(view, float3(0.05f, 0.04f, 0.035f), mullion);
+        view += float3(0.025f, 0.015f, 0.009f);
+        float frame = ss(-0.18f, -0.16f, d.y) * ss(0.42f, 0.40f, d.y);
+        col = mix(col, view, windowSide * frame);
     }
-    if (d.y < railTop) {
-        float baluster = step(fract(az * 24.0f), 0.08f);
-        col = mix(col, float3(0.03f, 0.03f, 0.045f), baluster * front);
+    // Ceiling: glowing cove ring and a sparkling chandelier overhead.
+    if (d.y > 0.42f) {
+        float2 q = d.xz / d.y;
+        float r = length(q);
+        float3 ceilingCol = float3(0.09f, 0.06f, 0.045f);
+        ceilingCol += float3(1.0f, 0.72f, 0.40f) * exp(-fabs(r - 1.6f) * 6.0f) * 0.45f;
+        float chandelier = exp(-r * 5.0f);
+        float sparkle = step(0.8f, vnoise(q * 40.0f + t * 0.8f));
+        ceilingCol += float3(1.0f, 0.85f, 0.6f) * chandelier * (0.6f + 0.8f * sparkle);
+        col = mix(col, ceilingCol, ss(0.42f, 0.48f, d.y));
     }
-    if (d.y < -0.55f) {
+    // Polished marble floor with soft veins and reflections, a burgundy rug with a gold border.
+    if (d.y < -0.18f) {
         float2 p = d.xz / -d.y;
-        float2 tile = fract(p * 1.6f);
-        float grout = max(ss(0.47f, 0.5f, fabs(tile.x - 0.5f)), ss(0.47f, 0.5f, fabs(tile.y - 0.5f)));
-        float3 floorCol = float3(0.035f, 0.033f, 0.045f) * (1.0f - 0.5f * grout);
-        // Rain rings on the wet floor.
-        float2 cell = floor(p * 1.3f);
-        float2 local = fract(p * 1.3f) - 0.5f;
-        float ph = fract(t * 0.9f + h21(cell));
-        float rr = length(local - (float2(h21(cell + 3.1f), h21(cell + 8.7f)) - 0.5f) * 0.6f);
-        float drop = ss(0.03f, 0.0f, fabs(rr - ph * 0.4f)) * (1.0f - ph);
-        float3 reflection = mix(float3(0.55f, 0.15f, 0.50f), float3(0.15f, 0.55f, 0.65f), 0.5f + 0.5f * cs.y);
-        floorCol += reflection * (0.12f + 0.10f * vnoise(p * 2.0f + t * 0.2f)) + float3(0.5f, 0.55f, 0.7f) * drop * 0.25f;
-        col = mix(col, floorCol, ss(-0.55f, -0.62f, d.y));
+        float vein = fbm4(p * 0.9f + float2(3.0f, 1.0f));
+        float3 marble = mix(float3(0.80f, 0.77f, 0.72f), float3(0.55f, 0.50f, 0.46f), ss(0.45f, 0.75f, vein)) * 0.55f;
+        float3 mirrored = float3(d.x, -d.y, d.z);
+        float3 reflection = (cityNight(mirrored, az, t) * windowSide + wall * (1.0f - windowSide)) * 0.35f;
+        float3 floorCol = marble + reflection;
+        float rug = step(fabs(p.x), 1.4f) * step(fabs(p.y + 0.4f), 1.0f);
+        float3 rugCol = float3(0.30f, 0.06f, 0.07f) * (0.85f + 0.15f * vnoise(p * 30.0f));
+        float border = clamp(step(1.25f, fabs(p.x)) + step(0.85f, fabs(p.y + 0.4f)), 0.0f, 1.0f);
+        rugCol = mix(rugCol, float3(0.65f, 0.48f, 0.20f), border);
+        floorCol = mix(floorCol, rugCol, rug);
+        col = mix(col, floorCol, ss(-0.18f, -0.24f, d.y));
     }
-
-    // Loft interior behind: warm wall, a lamp's glow, dark door frames at the opening.
-    float3 interior = float3(0.050f, 0.034f, 0.028f) * (0.7f + 0.3f * ss(-0.6f, 0.3f, d.y));
-    float lamp = exp(-angleBetween(az, 3.1415926f) * 3.0f) * exp(-fabs(d.y - 0.12f) * 6.0f);
-    interior += float3(1.0f, 0.62f, 0.32f) * lamp * 0.5f;
-    col = mix(interior, col, front);
-    float frame = ss(0.05f, 0.0f, fabs(fabs(az) - 1.65f));
-    col = mix(col, float3(0.02f, 0.018f, 0.02f), frame);
-
-    // Rain streaks falling in front of everything.
-    float cell = floor(az * 220.0f);
-    float rnd = h11(cell);
-    float speed = 2.5f + rnd * 3.0f;
-    float y = fract(d.y * 22.0f + t * speed + rnd * 13.0f);
-    float streak = step(0.55f, rnd) * ss(0.16f, 0.0f, y) * ss(0.5f, 0.0f, fabs(fract(az * 220.0f) - 0.5f));
-    col += float3(0.55f, 0.62f, 0.75f) * streak * 0.28f * (0.35f + 0.65f * front);
     return col;
 }
 
@@ -491,13 +421,14 @@ void environmentSurface(realitykit::surface_parameters params)
     float immersion = clamp(cp.w - id * 2.0f, 0.0f, 1.0f);
     float3 d = normalize(params.geometry().model_position());
 
+    // One explicit branch per environment id (retired ids 2, 4, 5 are never sent).
     float3 col;
-    if (id < 0.5f)      col = alpineDawn(d, t);
-    else if (id < 1.5f) col = desertNight(d, t);
-    else if (id < 2.5f) col = aboveClouds(d, t);
-    else if (id < 3.5f) col = tropicalLagoon(d, t);
-    else if (id < 4.5f) col = imaxTheater(d, cp.xyz, t);
-    else                col = rainyNeon(d, t);
+    if (id < 0.5f)      col = alpineDawn(d, t);        // 0 Lake
+    else if (id < 1.5f) col = desertNight(d, t);       // 1 Starry Night
+    else if (id < 3.5f) col = beachDay(d, t);          // 3 Beach
+    else if (id < 6.5f) col = float3(0.0f);            // 6 Dark Cinema: pure black
+    else if (id < 7.5f) col = seaSunrise(d, t);        // 7 Sea Sunrise
+    else                col = luxuryLounge(d, t);      // 8 Luxury Lounge
 
     // Progressive portal: a soft-edged opening in front (a little wider than tall) that grows with the dial
     // and wraps all the way around at 100 %.

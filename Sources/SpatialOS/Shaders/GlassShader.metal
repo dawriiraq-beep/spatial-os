@@ -122,14 +122,20 @@ void glassSurface(realitykit::surface_parameters params)
     }
 
     if (isBar) {
-        // Floating glass control bar: pill of frosted glass with the artwork on top.
+        // Floating Liquid Glass (ornaments, launcher, panels): light translucent frost so the room stays visible
+        // through it, a bright specular rim along the top edge, and a soft highlight that glides across the glass
+        // as the head moves (view-dependent), with the high-contrast white artwork on top.
         float grain = valueNoise(p * 90.0 + time * 0.03);
-        float frost = (isPanel ? 0.46 : 0.30) + 0.06 * grain;
+        float frost = (isPanel ? 0.40 : 0.28) + 0.06 * grain;
         float edge = smoothstep(0.0, -0.05, d);
         float rim  = (1.0 - edge) * inside;
-        float alpha = inside * mix(frost, 1.0, tex.a) * panelOpacity;
-        float3 glassBase = roomTint * (0.10 + 0.05 * roomLight);
-        float3 emissive = mix(glassBase, texLinear, tex.a) + roomTint * rim * (0.35 + 0.5 * focus) * roomLight;
+        float sweep = pow(0.5 + 0.5 * sin((p.x * 0.7 - p.y * 1.3) * 2.2 + (v.x * 1.7 + v.y * 2.3) * 3.0), 18.0);
+        float topEdge = smoothstep(0.03, 0.0, -d) * smoothstep(-0.1, 0.45, p.y / half_size.y);
+        float3 specularGlow = float3(1.0) * (sweep * 0.10 + topEdge * 0.35) * inside;
+        float alpha = inside * mix(frost + sweep * 0.06, 1.0, tex.a) * panelOpacity;
+        float3 glassBase = mix(roomTint * (0.10 + 0.05 * roomLight), float3(0.30, 0.33, 0.38), 0.22);
+        float3 emissive = mix(glassBase, texLinear, tex.a) + roomTint * rim * (0.35 + 0.5 * focus) * roomLight
+                        + specularGlow;
 
         surface.set_base_color(half3(glassBase));
         surface.set_emissive_color(half3(emissive));
@@ -153,6 +159,9 @@ void glassSurface(realitykit::surface_parameters params)
     // Soft top sheen across the glass cover.
     float sheen = smoothstep(0.55, -0.55, p.y - p.x * 0.25) * 0.045;
     content += roomTint * sheen * roomLight;
+    // Liquid-glass cover: a faint specular streak that glides over the content as the head moves.
+    float sweepW = pow(0.5 + 0.5 * sin((p.x * 0.7 - p.y * 1.3) * 2.2 + (v.x * 1.7 + v.y * 2.3) * 3.0), 22.0);
+    content += float3(sweepW * 0.035) * roomLight;
 
     // Frost grain + animated micro-noise on the bezel.
     float grain = valueNoise(p * 140.0) * 0.5 + valueNoise(p * 55.0 + time * 0.05) * 0.5;

@@ -13,6 +13,10 @@ struct HandSnapshot: Sendable {
     var pinchDistance: Float
     /// All four fingers extended and the hand is not pinching.
     var isOpenPalm: Bool
+    /// Which side of an open hand faces the camera: the sign of (indexMCP − wrist) × (littleMCP − wrist) in the
+    /// image (+1 / −1), 0 when the hand is edge-on, closed or its knuckles are not visible. Which sign is the
+    /// palm depends on the hand; a *change* of sign is a palm flip either way.
+    var palmSide: Float
     var wrist: CGPoint
     var confidence: Float
 }
@@ -104,6 +108,7 @@ final class HandVisionWorker: @unchecked Sendable {
                 let mid = CGPoint(x: (thumbS.x + indexS.x) / 2, y: (thumbS.y + indexS.y) / 2)
 
                 var open = false
+                var side: Float = 0
                 if pinchDistance > 0.10, let wrist = wristPoint, let middleMCP,
                    let middle = try? observation.recognizedPoint(.middleTip),
                    let ring = try? observation.recognizedPoint(.ringTip),
@@ -112,8 +117,20 @@ final class HandVisionWorker: @unchecked Sendable {
                     let palm = max(pixels(wrist.location, middleMCP.location), 1)
                     let tips = [index.location, middle.location, ring.location, little.location]
                     open = tips.allSatisfy { pixels($0, wrist.location) > palm * 1.55 }
+                    if open,
+                       let indexMCP = try? observation.recognizedPoint(.indexMCP),
+                       let littleMCP = try? observation.recognizedPoint(.littleMCP),
+                       min(indexMCP.confidence, littleMCP.confidence) > 0.3 {
+                        // Knuckle triangle area in real pixels: its sign is the side facing the camera; a thin
+                        // triangle (hand edge-on, mid-flip) reports 0.
+                        let w = CGPoint(x: wrist.location.x * sensorW, y: wrist.location.y * sensorH)
+                        let a = CGPoint(x: indexMCP.location.x * sensorW - w.x, y: indexMCP.location.y * sensorH - w.y)
+                        let b = CGPoint(x: littleMCP.location.x * sensorW - w.x, y: littleMCP.location.y * sensorH - w.y)
+                        let cross = a.x * b.y - a.y * b.x
+                        if abs(cross) > palm * palm * 0.12 { side = cross > 0 ? 1 : -1 }
+                    }
                 }
-                hands.append(HandSnapshot(pinchPoint: mid, pinchDistance: pinchDistance, isOpenPalm: open,
+                hands.append(HandSnapshot(pinchPoint: mid, pinchDistance: pinchDistance, isOpenPalm: open, palmSide: side,
                                           wrist: wristPoint.map { sensor($0.location) } ?? mid, confidence: confidence))
             }
             hands.sort { $0.wrist.x < $1.wrist.x }      // stable left/right identity
@@ -175,7 +192,7 @@ struct OneEuroFilter2D {
 ///  • Air tap — quick pinch (thumb–index < 0.045)  → click buttons / links at the cursor
 ///  • Pinch + move                                 → drag a window by its bar, or scroll a page
 ///  • Pinch held still 0.45 s on a page            → grab and move the window (see `AppModel`)
-///  • Open palm held 0.8 s                         → toggle the quick control center
+///  • Palm flip (open hand turned over, < 1.2 s)    → toggle the quick control capsule (visionOS)
 ///  • Two-hand pinch, move hands apart / near      → scale the window
 /// While pinching, the cursor holds still inside a small dead zone so a tap never turns into a scroll.
 /// When no hand is visible the app falls back to gaze dwell (see `AppModel`).
@@ -199,7 +216,8 @@ final class HandGestureTracker {
     @ObservationIgnored var onPinchEnded: (@MainActor (CGPoint) -> Void)?
     @ObservationIgnored var onPinchCancelled: (@MainActor (CGPoint) -> Void)?
     @ObservationIgnored var onHover: (@MainActor (CGPoint?) -> Void)?
-    @ObservationIgnored var onOpenPalm: (@MainActor () -> Void)?
+    /// An open hand turned over in front of the camera (palm ↔ back of the hand).
+    @ObservationIgnored var onPalmFlip: (@MainActor () -> Void)?
     @ObservationIgnored var onTwoHandBegan: (@MainActor () -> Void)?
     /// Ratio of the hand separation to the previous frame (>1 = hands moving apart).
     @ObservationIgnored var onTwoHandScale: (@MainActor (CGFloat) -> Void)?
@@ -214,14 +232,21 @@ final class HandGestureTracker {
     @ObservationIgnored private var lostFrames = 0
     @ObservationIgnored private var engageFrames = 0
     @ObservationIgnored private var releaseFrames = 0
-    @ObservationIgnored private var palmStart: TimeInterval?
-    @ObservationIgnored private var palmFired = false
+    /// Palm-flip state: the side seen on the last stable frames, when it was last seen, and the candidate side
+    /// that must hold for `flipStableFrames` frames before it counts.
+    @ObservationIgnored private var stableSide: Float = 0
+    @ObservationIgnored private var stableSideTime: TimeInterval = 0
+    @ObservationIgnored private var pendingSide: Float = 0
+    @ObservationIgnored private var pendingSideFrames = 0
+    @ObservationIgnored private var flipCooldownUntil: TimeInterval = 0
     @ObservationIgnored private var lastSeparation: CGFloat = 0
 
     /// Pinch engages below this and releases above `releaseDistance` (hysteresis).
     static let engageDistance: Float = 0.045
     static let releaseDistance: Float = 0.07
-    static let palmHold: TimeInterval = 0.8
+    /// A flip must finish within this time, each side seen for this many consecutive frames (15 Hz).
+    static let flipWindow: TimeInterval = 1.2
+    static let flipStableFrames = 2
     /// Screen points the pinching hand may wander before a tap becomes a drag.
     static let pinchDeadZone: CGFloat = 16
     /// 15 Hz Vision pass on the back camera (60 fps): every fourth frame.
@@ -283,8 +308,10 @@ final class HandGestureTracker {
         pinchDragEngaged = false
         engageFrames = 0
         releaseFrames = 0
-        palmStart = nil
-        palmFired = false
+        stableSide = 0
+        pendingSide = 0
+        pendingSideFrames = 0
+        flipCooldownUntil = 0
         lastSeparation = 0
         // The next frame may come from the other camera source (ARKit ↔ VR feed) with its own clock.
         lastSubmit = 0
@@ -295,6 +322,27 @@ final class HandGestureTracker {
     private func screenPoint(_ p: CGPoint, _ frame: HandFrame) -> CGPoint {
         let n = p.applying(frame.displayTransform)
         return CGPoint(x: n.x * frame.viewport.width, y: n.y * frame.viewport.height)
+    }
+
+    /// Fires `onPalmFlip` when one open hand shows one side for ≥ 2 frames and then the other side for ≥ 2 frames
+    /// within `flipWindow` — the visionOS "turn your hand over" gesture. Edge-on frames in between are ignored.
+    private func detectPalmFlip(_ frame: HandFrame) {
+        let t = frame.timestamp
+        if stableSide != 0, t - stableSideTime > Self.flipWindow { stableSide = 0 }
+        guard frame.hands.count == 1, let hand = frame.hands.first, hand.isOpenPalm, hand.palmSide != 0 else { return }
+        if hand.palmSide == pendingSide {
+            pendingSideFrames += 1
+        } else {
+            pendingSide = hand.palmSide
+            pendingSideFrames = 1
+        }
+        guard pendingSideFrames >= Self.flipStableFrames else { return }
+        if stableSide != 0, pendingSide != stableSide, t - stableSideTime <= Self.flipWindow, t >= flipCooldownUntil {
+            flipCooldownUntil = t + 1.5
+            onPalmFlip?()
+        }
+        stableSide = pendingSide
+        stableSideTime = t
     }
 
     private func handle(_ frame: HandFrame?) {
@@ -319,7 +367,6 @@ final class HandGestureTracker {
                     isPinching = false
                     isTwoHand = true
                     lastSeparation = separation
-                    palmStart = nil
                     onTwoHandBegan?()
                 } else if lastSeparation > 20, separation > 20 {
                     onTwoHandScale?(separation / lastSeparation)
@@ -335,17 +382,8 @@ final class HandGestureTracker {
             onTwoHandEnded?()
         }
 
-        // ---- open palm hold → control center -------------------------------------------
-        if !isPinching, frame.hands.contains(where: { $0.isOpenPalm }) {
-            if palmStart == nil { palmStart = frame.timestamp }
-            if let start = palmStart, !palmFired, frame.timestamp - start >= Self.palmHold {
-                palmFired = true
-                onOpenPalm?()
-            }
-        } else {
-            palmStart = nil
-            palmFired = false
-        }
+        // ---- palm flip → quick control capsule -----------------------------------------
+        if !isPinching { detectPalmFlip(frame) }
 
         // ---- single-hand pinch / drag -----------------------------------------------------
         guard let hand = frame.hands.min(by: { $0.pinchDistance < $1.pinchDistance }) else { return }
@@ -386,7 +424,7 @@ final class HandGestureTracker {
                 if engageFrames >= 2 {
                     engageFrames = 0
                     isPinching = true
-                    palmStart = nil
+                    pendingSideFrames = 0
                     pinchAnchor = point
                     pinchDragEngaged = false
                     pinchStartTime = ProcessInfo.processInfo.systemUptime

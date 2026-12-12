@@ -93,3 +93,58 @@ struct CameraAccessCard: View {
         .padding(.horizontal, 32)
     }
 }
+
+/// PC pairing: corner brackets over the live camera while Vision looks for the QR code, with a hint and Cancel.
+struct QRScanOverlay: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        VStack(spacing: 18) {
+            Spacer()
+            ZStack {
+                ForEach(0..<4, id: \.self) { corner in
+                    QRCornerBracket()
+                        .stroke(Color.white, style: StrokeStyle(lineWidth: 5, lineCap: .round, lineJoin: .round))
+                        .frame(width: 54, height: 54)
+                        .rotationEffect(.degrees(Double(corner) * 90))
+                        .offset(x: corner == 0 || corner == 3 ? -98 : 98, y: corner < 2 ? -98 : 98)
+                }
+            }
+            .frame(width: 250, height: 250)
+            .shadow(color: .black.opacity(0.5), radius: 6)
+            Spacer()
+            VStack(spacing: 6) {
+                Text("وجّه الكاميرا نحو رمز QR على شاشة الكمبيوتر")
+                    .font(.subheadline.weight(.semibold))
+                Text("Run spatialos-host on your PC")
+                    .font(.footnote).opacity(0.8)
+            }
+            .multilineTextAlignment(.center)
+            .padding(16)
+            .glassPanel()
+            Button {
+                model.cancelQRScan()
+            } label: {
+                Text("إلغاء")
+                    .font(.subheadline.weight(.semibold))
+                    .padding(.horizontal, 26).padding(.vertical, 10)
+                    .glassPanel(cornerRadius: 20)
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 110)
+        }
+        .padding(.horizontal, 24)
+    }
+}
+
+/// Top-left corner bracket (rotated for the other three corners).
+struct QRCornerBracket: Shape {
+    func path(in rect: CGRect) -> Path {
+        var path = Path()
+        path.move(to: CGPoint(x: rect.minX, y: rect.maxY))
+        path.addLine(to: CGPoint(x: rect.minX, y: rect.minY + 14))
+        path.addQuadCurve(to: CGPoint(x: rect.minX + 14, y: rect.minY), control: CGPoint(x: rect.minX, y: rect.minY))
+        path.addLine(to: CGPoint(x: rect.maxX, y: rect.minY))
+        return path
+    }
+}

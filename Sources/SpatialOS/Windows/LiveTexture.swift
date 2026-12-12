@@ -1,5 +1,4 @@
 import CoreImage
-import CoreImage.CIFilterBuiltins
 import CoreVideo
 import Metal
 import RealityKit
@@ -31,29 +30,17 @@ enum MetalContext {
     static let library: MTLLibrary? = device?.makeDefaultLibrary()
 }
 
-/// Average colours (linear RGB) of a frame's left third, whole frame and right third — the IMAX world's
-/// ambilight walls follow them.
-struct AmbilightSample: Sendable, Equatable {
-    var left: SIMD3<Float>
-    var center: SIMD3<Float>
-    var right: SIMD3<Float>
-
-    static let dark = AmbilightSample(left: SIMD3<Float>(0.1, 0.1, 0.12), center: SIMD3<Float>(0.1, 0.1, 0.12),
-                                      right: SIMD3<Float>(0.1, 0.1, 0.12))
-}
-
 /// One frame waiting to be drawn into a drawable's texture by the upload worker.
 struct TextureUploadJob: @unchecked Sendable {
     let image: CIImage
     let texture: MTLTexture
     let width: Int
     let height: Int
-    let measureAverage: Bool
 }
 
-/// Background GPU uploader. Scales / flips each frame into its drawable texture and measures the average
-/// colour entirely off the main thread, so the 120 Hz render + touch loop never waits on a texture upload or
-/// a GPU readback. `CIContext` and `MTLCommandQueue` are thread-safe; all work is serialized on one queue.
+/// Background GPU uploader. Scales / flips each frame into its drawable texture entirely off the main thread,
+/// so the 120 Hz render + touch loop never waits on a texture upload. `CIContext` and `MTLCommandQueue` are
+/// thread-safe; all work is serialized on one queue.
 final class TextureUploadWorker: @unchecked Sendable {
     static let shared = TextureUploadWorker()
 
@@ -78,22 +65,22 @@ final class TextureUploadWorker: @unchecked Sendable {
         }
     }
 
-    /// Draws `job` on the worker queue, then calls `completion` on the main actor with the ambilight colours
-    /// (when requested) once the GPU has finished writing the texture.
-    func upload(_ job: TextureUploadJob, completion: @escaping @MainActor @Sendable (AmbilightSample?) -> Void) {
+    /// Draws `job` on the worker queue, then calls `completion` on the main actor once the GPU has finished
+    /// writing the texture.
+    func upload(_ job: TextureUploadJob, completion: @escaping @MainActor @Sendable () -> Void) {
         queue.async { [self] in
-            let average = self.render(job)
-            Task { @MainActor in completion(average) }
+            self.render(job)
+            Task { @MainActor in completion() }
         }
     }
 
     /// Aspect-fits the image into the texture over a near-black background and flips it from CoreImage's
     /// bottom-left origin to the texture's top-left origin.
-    private func render(_ job: TextureUploadJob) -> AmbilightSample? {
-        guard let context, let commandQueue, let commandBuffer = commandQueue.makeCommandBuffer() else { return nil }
+    private func render(_ job: TextureUploadJob) {
+        guard let context, let commandQueue, let commandBuffer = commandQueue.makeCommandBuffer() else { return }
         let image = job.image
         let extent = image.extent
-        guard extent.width > 0, extent.height > 0, extent.width.isFinite, extent.height.isFinite else { return nil }
+        guard extent.width > 0, extent.height > 0, extent.width.isFinite, extent.height.isFinite else { return }
 
         let target = CGRect(x: 0, y: 0, width: job.width, height: job.height)
         let scale = min(target.width / extent.width, target.height / extent.height)
@@ -110,32 +97,6 @@ final class TextureUploadWorker: @unchecked Sendable {
         context.render(flipped, to: job.texture, commandBuffer: commandBuffer, bounds: target, colorSpace: colorSpace)
         commandBuffer.commit()
         commandBuffer.waitUntilCompleted()
-
-        guard job.measureAverage else { return nil }
-        let third = extent.width / 3
-        let leftRect = CGRect(x: extent.minX, y: extent.minY, width: third, height: extent.height)
-        let rightRect = CGRect(x: extent.maxX - third, y: extent.minY, width: third, height: extent.height)
-        guard let center = averageColor(of: image, in: extent, context: context) else { return nil }
-        let left = averageColor(of: image, in: leftRect, context: context) ?? center
-        let right = averageColor(of: image, in: rightRect, context: context) ?? center
-        return AmbilightSample(left: left, center: center, right: right)
-    }
-
-    private func averageColor(of image: CIImage, in rect: CGRect, context: CIContext) -> SIMD3<Float>? {
-        let filter = CIFilter.areaAverage()
-        filter.inputImage = image
-        filter.extent = rect
-        guard let output = filter.outputImage else { return nil }
-        // The 1×1 result sits at the region's origin; read it from the output's own extent.
-        let e = output.extent
-        let bounds = (e.isInfinite || e.isEmpty || !e.minX.isFinite || !e.minY.isFinite)
-            ? CGRect(x: 0, y: 0, width: 1, height: 1)
-            : CGRect(x: e.minX, y: e.minY, width: 1, height: 1)
-        var pixel = [UInt8](repeating: 0, count: 4)
-        context.render(output, toBitmap: &pixel, rowBytes: 4, bounds: bounds,
-                       format: .RGBA8, colorSpace: colorSpace)
-        let linear = { (v: UInt8) -> Float in powf(Float(v) / 255, 2.2) }
-        return SIMD3<Float>(linear(pixel[0]), linear(pixel[1]), linear(pixel[2]))
     }
 }
 
@@ -150,10 +111,6 @@ final class LiveTexture {
     let pixelHeight: Int
     private let queue: TextureResource.DrawableQueue
     private(set) var framesPresented = 0
-    /// Average colour (linear) of the latest frames.
-    var averageColor: SIMD3<Float> { ambilight.center }
-    /// Left / centre / right colours of the latest frames; drive the IMAX ambilight.
-    private(set) var ambilight = AmbilightSample.dark
     /// Latest frame for the vision assistant.
     private(set) var lastImage: CIImage?
     /// A frame is still being drawn on the worker; newer frames are dropped until it is presented.
@@ -204,14 +161,11 @@ final class LiveTexture {
         isUploading = true
         framesPresented += 1
         lastImage = image
-        let job = TextureUploadJob(image: image, texture: drawable.texture, width: pixelWidth, height: pixelHeight,
-                                   measureAverage: framesPresented % 15 == 1)
+        let job = TextureUploadJob(image: image, texture: drawable.texture, width: pixelWidth, height: pixelHeight)
         let drawableBox = UncheckedBox(drawable)
-        TextureUploadWorker.shared.upload(job) { [weak self] average in
+        TextureUploadWorker.shared.upload(job) { [weak self] in
             drawableBox.value.present()
-            guard let self else { return }
-            self.isUploading = false
-            if let average { self.ambilight = average }
+            self?.isUploading = false
         }
         return true
     }

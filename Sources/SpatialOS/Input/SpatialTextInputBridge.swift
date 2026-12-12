@@ -26,6 +26,8 @@ final class SpatialTextInputBridge {
     private var lettersKind: KeyboardLayoutKind
 
     var isVisible: Bool { target != nil }
+    /// Dictation started from a window's voice-search button: the final transcript is submitted at once.
+    private var submitAfterDictation = false
 
     /// Web page the keyboard is attached to (its address field or the page itself).
     var webContent: WebWindowContent? {
@@ -57,12 +59,24 @@ final class SpatialTextInputBridge {
         let initialKind: KeyboardLayoutKind = arabic ? .arabic : .english
         kind = initialKind
         lettersKind = initialKind
+        speech.onPartial = { [weak self] text in
+            // Live transcript in the keyboard's field while collecting an address / question.
+            guard let self, self.collectsDraft else { return }
+            self.draft = text
+        }
         speech.onFinal = { [weak self] text in
-            self?.isDictating = false
-            self?.insert(text)
+            guard let self else { return }
+            self.isDictating = false
+            if self.collectsDraft { self.draft = "" }
+            self.insert(text)
+            if self.submitAfterDictation {
+                self.submitAfterDictation = false
+                self.submit()
+            }
         }
         speech.onError = { [weak self] message in
             self?.isDictating = false
+            self?.submitAfterDictation = false
             self?.onStatus?(message)
         }
     }
@@ -76,6 +90,19 @@ final class SpatialTextInputBridge {
         }
     }
 
+    /// The target collects text in `draft` (address / assistant question) rather than typing into a page.
+    private var collectsDraft: Bool {
+        switch target {
+        case .webAddress, .assistant: return true
+        case .webPage, .pc, nil: return false
+        }
+    }
+
+    /// Speech locale that matches the keyboard's language (Arabic or English).
+    var dictationLocale: String {
+        lettersKind == .arabic ? "ar-SA" : "en-US"
+    }
+
     // MARK: Lifecycle
 
     func present(_ target: Target, title: String) {
@@ -85,7 +112,19 @@ final class SpatialTextInputBridge {
         shift = false
     }
 
+    /// Window ornament "voice search": the glass keyboard opens under the window in address mode and listens
+    /// right away (Arabic or English, following the keyboard language); the recognized text is searched / opened
+    /// as soon as you stop speaking.
+    func startVoiceSearch(_ web: WebWindowContent, title: String) {
+        present(.webAddress(web), title: title)
+        submitAfterDictation = true
+        isDictating = true
+        let locale = dictationLocale
+        Task { await speech.start(localeID: locale) }
+    }
+
     func dismiss() {
+        submitAfterDictation = false
         if isDictating { speech.stop(deliver: false); isDictating = false }
         target = nil
         draft = ""
@@ -172,7 +211,7 @@ final class SpatialTextInputBridge {
             return
         }
         isDictating = true
-        let locale = AssistantSettings.shared.speechLocale
+        let locale = dictationLocale
         Task { await speech.start(localeID: locale) }
     }
 }

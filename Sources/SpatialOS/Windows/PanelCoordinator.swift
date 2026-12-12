@@ -52,6 +52,8 @@ struct PanelContentState {
     var keyboard: KeyboardArtworkState?
     /// Window the keyboard is docked under (nil → free-floating).
     var keyboardPlacement: KeyboardPlacement?
+    /// Palm-flip quick capsule (time, battery, immersion, VR mode).
+    var quick: QuickCapsuleState
 }
 
 /// Look-down mini dock + control center (VR / glasses), IPD calibration bar, assistant answer card,
@@ -64,10 +66,12 @@ final class PanelCoordinator {
 
     let keyboard = SpatialPanel(id: "keyboard", size: GlassKeyboardLayout.panelSize)
     let dock = SpatialPanel(id: "dock", size: DockLayout.panelSize)
-    /// visionOS Home View: 18 icon sprites + its glass tab / paging capsule.
+    /// visionOS palm-flip capsule: time, battery, immersion ±, VR mode, launcher.
+    let quick = SpatialPanel(id: "quick", size: QuickCapsuleLayout.panelSize)
+    /// Launcher: glass plate with three tabs + 10 floating icon sprites.
     let home = HomeView()
 
-    var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, dock] + home.panels }
+    var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, dock, quick] + home.panels }
 
     /// Set by the app: panels the user asked for explicitly (not look-down / timers).
     var wantsKeyboard = false
@@ -85,7 +89,25 @@ final class PanelCoordinator {
         keyboard.cornerRadius = 0.09
         dock.minRenderInterval = 0.12
         dock.cornerRadius = 0.5
+        quick.minRenderInterval = 0.1
+        quick.cornerRadius = 0.5
     }
+
+    /// The quick capsule stays up until this time (extended by every press on it).
+    private(set) var quickUntil: CFTimeInterval = 0
+    /// Quick capsule button under the pointer (set by the app each frame).
+    var quickHighlight: String?
+    static let quickDuration: CFTimeInterval = 8
+
+    func toggleQuick(now: CFTimeInterval) {
+        quickUntil = now < quickUntil ? 0 : now + Self.quickDuration
+    }
+
+    func keepQuickOpen(now: CFTimeInterval) {
+        if now < quickUntil { quickUntil = now + Self.quickDuration }
+    }
+
+    func hideQuick() { quickUntil = 0 }
 
     /// Calibration bar stays visible until this time (or until "Done").
     var calibrationUntil: CFTimeInterval = 0
@@ -126,7 +148,19 @@ final class PanelCoordinator {
         }
         placeKeyboard(visible: wantsKeyboard && state.keyboard != nil, placement: state.keyboardPlacement,
                       fade: fade, dt: dt, viewer: viewer)
-        home.update(dt: dt, now: now, viewer: viewer)
+        home.update(dt: dt, now: now)
+        // Quick capsule: on the eye line, a little closer than the windows (re-latched each time it opens).
+        place(quick, visible: now < quickUntil, fade: fade, viewer: viewer) {
+            viewer.position + viewer.horizontalForward * 0.75 + SIMD3<Float>(0, -0.10, 0)
+        }
+        if quick.opacity > 0.02 || now < quickUntil {
+            let highlight = quick.hoverGlow > 0.3 ? quickHighlight : nil
+            refresh(quick, key: "\(state.quick)|\(highlight ?? "")", now: now) {
+                PanelRenderer.texture(QuickCapsuleArtwork(state: state.quick, highlight: highlight)).map {
+                    ($0, QuickCapsuleLayout.buttons())
+                }
+            }
+        }
         place(calibration, visible: now < calibrationUntil, fade: fade, viewer: viewer) {
             viewer.position + viewer.horizontalForward * 1.05 + SIMD3<Float>(0, -0.10, 0)
         }

@@ -76,6 +76,8 @@ targets:
       - sdk: NaturalLanguage.framework
       - sdk: Security.framework
       - sdk: ImageIO.framework
+      - sdk: Photos.framework
+      - sdk: PhotosUI.framework
     info:
       path: Config/Info.plist
       properties:
@@ -110,6 +112,7 @@ targets:
         NSSpeechRecognitionUsageDescription: "SpatialOS converts your spoken questions (Arabic or English) into text for the Vision Co-Pilot assistant."
         NSFaceIDUsageDescription: "Face tracking is used for eye-gaze window focus. No biometric data is stored."
         NSPhotoLibraryAddUsageDescription: "Save captures taken inside SpatialOS."
+        NSPhotoLibraryUsageDescription: "SpatialOS shows your photos and videos on a giant screen in your room or inside the VR headset (المعرض)."
         NSAppTransportSecurity:
           NSAllowsLocalNetworking: true
           NSAllowsArbitraryLoadsInWebContent: true

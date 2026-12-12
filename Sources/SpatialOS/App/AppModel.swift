@@ -1,6 +1,8 @@
 @preconcurrency import ARKit
 @preconcurrency import AVFoundation
+import ImageIO
 import Observation
+import PhotosUI
 import QuartzCore
 import RealityKit
 import SwiftUI
@@ -35,7 +37,12 @@ final class AppModel {
     let textInput = SpatialTextInputBridge()
 
     // MARK: UI state
+    /// Full-screen AVFoundation QR scanner — only when no live camera stream is available (see `beginPCMirror`).
     var showQRScanner = false
+    /// Looking for the PC's pairing QR code in the live camera frames (Vision), room / VR view stays up.
+    private(set) var qrScanning = false
+    /// System photo picker for the gallery (handheld).
+    var showPhotosPicker = false
     var showSettings = false
     var showURLEntry = false
     var showWorkspaces = false
@@ -95,6 +102,10 @@ final class AppModel {
     /// The sliders' session interrupted ARKit once: it stays off so the live room always wins.
     @ObservationIgnored private var cameraControlsRevoked = false
     @ObservationIgnored private var lastGazeClick: CFTimeInterval = 0
+    @ObservationIgnored private let qrDetector = QRCodeDetector()
+    @ObservationIgnored private var qrInFlight = false
+    @ObservationIgnored private var qrLastSubmit: TimeInterval = 0
+    @ObservationIgnored private var qrDeadline: CFTimeInterval = 0
     /// World ray of the air hand in the VR headset this frame (nil when no hand is visible).
     @ObservationIgnored private var vrHandRayNow: Ray?
     /// Hand points from the VR feed are reported in units of its 640×480 sensor image.
@@ -153,6 +164,10 @@ final class AppModel {
             } else if let view = self.arView {
                 // Straight from `session(_:didUpdate:)`: one Vision pass every 1/15 s, off the main thread.
                 self.hands.submit(frame: frame, viewportSize: view.bounds.size, orientation: self.interfaceOrientation)
+                if self.qrScanning {
+                    self.scanForQR(UncheckedBox(frame.capturedImage), timestamp: frame.timestamp,
+                                   orientation: HandVisionWorker.imageOrientation(for: self.interfaceOrientation))
+                }
             }
         }
         ar.onCameraLive = { [weak self] in
@@ -181,7 +196,7 @@ final class AppModel {
         hands.onPinchMoved = { [weak self] p in self?.pointerMoved(screenPoint: p, source: .hand) }
         hands.onPinchEnded = { [weak self] p in self?.pointerEnded(screenPoint: p, cancelled: false, source: .hand) }
         hands.onPinchCancelled = { [weak self] p in self?.pointerEnded(screenPoint: p, cancelled: true, source: .hand) }
-        hands.onOpenPalm = { [weak self] in self?.toggleControlCenter() }
+        hands.onPalmFlip = { [weak self] in self?.toggleQuickCapsule() }
         hands.onTwoHandBegan = { [weak self] in
             guard let self else { return }
             self.twoHandWindowID = self.windows.gazeWindowID ?? self.windows.focusedID
@@ -212,6 +227,14 @@ final class AppModel {
 
         windows.onRequestKeyboard = { [weak self] window in self?.toggleKeyboard(for: window) }
         windows.onRequestTrackpad = { [weak self] _ in self?.trackpadTarget = .pc }
+        windows.onRequestVoiceSearch = { [weak self] window in
+            guard let self, let web = window.content as? WebWindowContent else { return }
+            self.textInput.startVoiceSearch(web, title: web.title)
+        }
+        windows.onRequestAddress = { [weak self] window in
+            guard let self, let web = window.content as? WebWindowContent else { return }
+            self.textInput.present(.webAddress(web), title: web.title)
+        }
         windows.onWindowsChanged = { [weak self] in self?.scheduleLayoutSave() }
         // Tapping a text field inside a page opens the 3D keyboard under that window; tapping elsewhere
         // in the same page closes it again. Nothing else opens it except the keyboard buttons.
@@ -558,6 +581,10 @@ final class AppModel {
         }
 
         driver.setMaximumFramesPerSecond(thermal.maxFramesPerSecond)
+        if qrScanning, now > qrDeadline {
+            qrScanning = false
+            announce("No QR code found — run spatialos-host on your PC and try again")
+        }
         updateTrackingFreeze()
         updatePowerPolicy()
         // Camera watchdog: ARKit should be streaming but no frame arrived → run it again.
@@ -588,8 +615,7 @@ final class AppModel {
 
         let ray = hoverRay(viewer: viewer, dt: dt)
         let envState = environments.update(dt: dt, now: now, viewer: viewer.position, viewerForward: viewer.forward,
-                                           windows: windows.windows,
-                                           focusedID: windows.gazeWindowID ?? windows.focusedID, pointerRay: ray)
+                                           pointerRay: ray)
         updateOcclusion(immersion: environments.immersion)
 
         panels.update(dt: dt, now: now, viewer: viewer, state: panelState(now: now))
@@ -601,8 +627,10 @@ final class AppModel {
         for p in panels.all { p.hoverGlow += (((panelWins && panelHit?.panel === p) ? 1 : 0) - p.hoverGlow) * 0.2 }
         keyboardHighlight = (panelWins && panelHit?.panel === panels.keyboard) ? panelHit?.button?.id : nil
         panels.dockHighlight = (panelWins && panelHit?.panel === panels.dock) ? panelHit?.button?.id : nil
-        panels.home.barHighlight = (panelWins && panelHit?.panel === panels.home.bar) ? panelHit?.button?.id : nil
+        panels.home.plateHighlight = (panelWins && panelHit?.panel === panels.home.plate) ? panelHit?.button?.id : nil
+        panels.quickHighlight = (panelWins && panelHit?.panel === panels.quick) ? panelHit?.button?.id : nil
         if homeOpen != panels.home.isOpen { homeOpen = panels.home.isOpen }
+        if panels.home.isOpen { updateLauncherContent(now: now) }
         let dwell = updateDwell(dt: dt, now: now, panelHit: panelWins ? panelHit : nil, windowHit: windowHit)
 
         // 3D air cursor: a ring in space along the hand ray (on the window / panel it points at, else 1 m
@@ -685,13 +713,16 @@ final class AppModel {
                 listening: textInput.isDictating)
             placement = keyboardWindow.map { KeyboardPlacement.below($0) }
         }
+        let quick = QuickCapsuleState(time: cc.time, batteryPercent: cc.batteryPercent, charging: cc.charging,
+                                      immersionPercent: cc.immersionPercent, vrActive: vrActive)
         return PanelContentState(
             controlCenter: cc,
             calibration: CalibrationState(ipdMillimeters: vr.ipdMillimeters, lensStrength: vr.lensStrength),
             answer: answer,
             controlCenterEnabled: vrActive || glassesActive,
             keyboard: keyboard,
-            keyboardPlacement: placement)
+            keyboardPlacement: placement,
+            quick: quick)
     }
 
     private func buildControlCenterState() -> ControlCenterState {
@@ -790,6 +821,20 @@ final class AppModel {
             handleHomeButton(button)
         case ("answer", "speak"):
             if assistant.phase == .speaking { assistant.stopSpeaking() } else { assistant.speak(assistant.answer) }
+        case ("quick", "quick-imm-"):
+            environments.nudgeImmersion(by: -0.1)
+            panels.keepQuickOpen(now: CACurrentMediaTime())
+        case ("quick", "quick-imm+"):
+            environments.nudgeImmersion(by: 0.1)
+            panels.keepQuickOpen(now: CACurrentMediaTime())
+        case ("quick", "quick-vr"):
+            panels.hideQuick()
+            if vrActive { exitVR() } else { enterVR() }
+        case ("quick", "quick-home"):
+            panels.hideQuick()
+            if !panels.home.isOpen { toggleHome() }
+        case ("quick", "quick-close"):
+            panels.hideQuick()
         default: break
         }
     }
@@ -814,6 +859,7 @@ final class AppModel {
         VRModeController.requestOrientation(landscape: true)
 
         vrActive = true
+        windows.headMounted = true
         updatePowerPolicy()                          // ARKit off → gyroscope head pose from here on
         let controller = vr.start()
         controller.onBindingsChanged = { [weak self] bindings in
@@ -823,7 +869,7 @@ final class AppModel {
         controller.updateViewer(currentViewer)
         primaryBinding.root.isEnabled = false        // the hidden phone view renders nothing while in VR
 
-        if environments.current == nil { environments.select(.imax) }
+        if environments.current == nil { environments.select(.lake) }
         environments.setImmersion(1)
 
         UIApplication.shared.isIdleTimerDisabled = true
@@ -840,6 +886,7 @@ final class AppModel {
     func exitVR() {
         guard vrActive else { return }
         vrActive = false
+        windows.headMounted = false
         volumeButtons.stop()
         vr.stop()
         windows.bindings = [primaryBinding]
@@ -881,6 +928,10 @@ final class AppModel {
         vrCameraFOV = frame.horizontalFOV
         hands.submit(pixelBuffer: frame.buffer, timestamp: frame.timestamp, orientation: interfaceOrientation,
                      viewport: Self.vrHandViewport)
+        if qrScanning {
+            scanForQR(frame.buffer, timestamp: frame.timestamp,
+                      orientation: HandVisionWorker.imageOrientation(for: interfaceOrientation))
+        }
     }
 
     /// World ray from the head through the air hand seen by the back camera (VR headset, landscape-right).
@@ -1028,20 +1079,105 @@ final class AppModel {
         }
     }
 
+    /// PC mirror pairing: the QR code is found in the live camera frames with Vision (the room / VR view stays
+    /// up, ARKit keeps running). Only when no camera stream exists (USB-C glasses, camera off) does the
+    /// full-screen AVFoundation scanner take over the camera.
     func beginPCMirror() {
-        ar.pause()
-        showQRScanner = true
+        if vrActive || (ar.isRunning && !glassesActive && !arSuspended) {
+            qrScanning = true
+            qrLastSubmit = 0
+            qrDeadline = CACurrentMediaTime() + 60
+            announce("وجّه الكاميرا نحو رمز QR على شاشة الكمبيوتر")
+        } else {
+            ar.pause()
+            showQRScanner = true
+        }
     }
 
+    func cancelQRScan() {
+        qrScanning = false
+    }
+
+    /// One QR pass every 0.2 s on the detector's queue (never more than one in flight).
+    private func scanForQR(_ buffer: UncheckedBox<CVPixelBuffer>, timestamp: TimeInterval,
+                           orientation: CGImagePropertyOrientation) {
+        guard qrScanning, !qrInFlight, timestamp - qrLastSubmit >= 0.2 || timestamp < qrLastSubmit else { return }
+        qrLastSubmit = timestamp
+        qrInFlight = true
+        qrDetector.detect(buffer, orientation: orientation) { [weak self] payload in
+            Task { @MainActor in
+                guard let self else { return }
+                self.qrInFlight = false
+                guard self.qrScanning, let payload else { return }
+                self.qrScanning = false
+                self.haptics.play(.windowOpen)
+                self.connectMirror(code: payload)
+            }
+        }
+    }
+
+    /// Result of the full-screen fallback scanner.
     func finishScanning(code: String?) {
         showQRScanner = false
         if !glassesActive && !arSuspended { ar.start(restoringSavedMap: false) }
         guard let code else { return }
+        connectMirror(code: code)
+    }
+
+    private func connectMirror(code: String) {
         if !mirror.connect(qrPayload: code) {
             haptics.play(.error)
             if case .failed(let message) = mirror.state { announce(message) }
         } else {
             announce("Connecting to PC…")
+        }
+    }
+
+    // MARK: Gallery
+
+    /// "المعرض": handheld → the system PhotosPicker (pick a photo or video); inside the headset (no picker can be
+    /// used there) → the in-window photo library grid. Either way the result plays on the giant curved screen.
+    func openGallery() {
+        if vrActive || glassesActive {
+            withMediaWindow { $0.showLibrary() }
+        } else {
+            showPhotosPicker = true
+        }
+    }
+
+    /// A photo or video chosen in the system picker.
+    func openPicked(_ item: PhotosPickerItem) {
+        Task { @MainActor [weak self] in
+            if let movie = try? await item.loadTransferable(type: PickedMovie.self) {
+                self?.withMediaWindow { $0.openPicked(movie: movie.url) }
+            } else if let data = try? await item.loadTransferable(type: Data.self) {
+                self?.withMediaWindow { $0.openPicked(imageData: data) }
+            } else {
+                self?.haptics.play(.error)
+                self?.announce("تعذّر فتح العنصر")
+            }
+        }
+    }
+
+    /// The gallery window (created on first use), always shown as the giant curved cinema screen.
+    private func withMediaWindow(_ body: (MediaWindowContent) -> Void) {
+        let viewer = currentViewer
+        if let existing = windows.windows.first(where: { $0.kind == .media }),
+           let media = existing.content as? MediaWindowContent {
+            if existing.isMinimized { windows.restoreWindow(existing.id, viewer: viewer) }
+            windows.focus(existing.id)
+            body(media)
+            if !existing.isCinema { windows.toggleCinema(existing.id, viewer: viewer) }
+            return
+        }
+        do {
+            let media = try MediaWindowContent()
+            let window = windows.openMedia(content: media, viewer: viewer)
+            body(media)
+            windows.toggleCinema(window.id, viewer: viewer)
+        } catch {
+            haptics.play(.error)
+            announce("Could not open the gallery: \(error.localizedDescription)")
         }
     }
 
@@ -1193,38 +1329,85 @@ final class AppModel {
 
     // MARK: Device apps & gestures
 
-    /// Opens / closes the visionOS Home View in front of the viewer.
+    /// Opens / closes the launcher in front of the viewer, centred on the comfortable eye line.
     func toggleHome() {
-        panels.home.toggle(viewer: currentViewer)
+        if panels.home.isOpen {
+            panels.home.close()
+        } else {
+            let viewer = currentViewer
+            panels.home.open(viewer: viewer,
+                             centerY: windows.eyeLineY(viewerY: viewer.position.y, distance: HomeLayout.distance))
+            updateLauncherContent(now: 0)
+        }
         haptics.play(.snap)
     }
 
-    /// Home View: tabs, paging, close, and the icons themselves (apps, worlds, PC mirror).
+    @ObservationIgnored private var launcherContentTime: CFTimeInterval = -1
+
+    /// Live parts of the launcher: the immersion read-out and the Open Windows tab (windows + workspaces).
+    private func updateLauncherContent(now: CFTimeInterval) {
+        guard now == 0 || now - launcherContentTime > 0.25 else { return }
+        launcherContentTime = now
+        let home = panels.home
+        home.immersionPercent = Int((environments.immersionTarget * 100).rounded())
+        var slots: [HomeItem?] = Array(repeating: nil, count: HomeLayout.slotCount)
+        for (index, w) in windows.windows.prefix(HomeLayout.columns).enumerated() { slots[index] = HomeItem.window(w) }
+        slots[HomeLayout.columns] = HomeItem.saveWorkspace
+        for (index, workspace) in workspaces.prefix(HomeLayout.columns - 1).enumerated() {
+            slots[HomeLayout.columns + 1 + index] = HomeItem.workspace(workspace)
+        }
+        home.setWindowSlots(slots)
+    }
+
+    /// Launcher: tabs, bottom buttons, immersion ±, and the icons themselves (apps, gallery, environments,
+    /// open windows, workspaces).
     private func handleHomeButton(_ button: String) {
         let home = panels.home
         switch button {
         case "tab-apps": home.setTab(.apps)
         case "tab-worlds": home.setTab(.worlds)
-        case "page-": home.previousPage()
-        case "page+": home.nextPage()
-        case "close": home.close()
+        case "tab-windows":
+            home.setTab(.windows)
+            updateLauncherContent(now: 0)
+        case "arrange":
+            // "رتّب قدامي": every window (minimized ones too) on a balanced arc in front of you.
+            home.close()
+            tidyWindows()
+        case "hide": home.close()
+        case "imm-":
+            environments.nudgeImmersion(by: -0.1)
+            updateLauncherContent(now: 0)
+        case "imm+":
+            environments.nudgeImmersion(by: 0.1)
+            updateLauncherContent(now: 0)
         default:
             guard let item = home.item(forButton: button) else { return }
             switch item.action {
-            case .app(let id):
-                if let app = DeviceAppCatalog.app(id: id) { openInGlasses(app) }
-            case .world(let raw):
+            case .app(let service):
                 home.close()
+                open(service)
+            case .gallery:
+                home.close()
+                openGallery()
+            case .world(let raw):
                 if let world = ImmersiveEnvironment(rawValue: raw) {
                     environments.select(world)
-                    announce("\(world.title) — turn the dial for more or less immersion")
+                    announce(world.arabicTitle)
                 } else {
                     restoreLivePassthrough()
-                    announce("Real room")
+                    announce("غرفتك — الكاميرا الحية")
                 }
-            case .pcMirror:
+                updateLauncherContent(now: 0)
+            case .window(let id):
                 home.close()
-                beginPCMirror()
+                windows.restoreWindow(id, viewer: currentViewer)
+            case .workspace(let id):
+                guard let workspace = workspaces.first(where: { $0.id == id }) else { return }
+                home.close()
+                restoreWorkspace(workspace)
+            case .saveWorkspace:
+                saveWorkspace()
+                updateLauncherContent(now: 0)
             }
         }
     }
@@ -1234,20 +1417,10 @@ final class AppModel {
         haptics.play(.snap)
     }
 
-    /// Opens an app as an embedded 3D web window inside the current scene (never leaves SpatialOS).
-    func openInGlasses(_ app: DeviceApp) {
-        do {
-            if let service = app.service {
-                try windows.openWeb(service, viewer: currentViewer)
-            } else if let web = app.webURL, let url = URL(string: web) {
-                try windows.openWeb(.browser, url: url, viewer: currentViewer)
-            }
-            panels.home.close()
-            announce("\(app.name) opened")
-        } catch {
-            haptics.play(.error)
-            announce("Could not open \(app.name): \(error.localizedDescription)")
-        }
+    /// Palm flip (or the dock): the quick capsule with time, battery, immersion and VR mode.
+    func toggleQuickCapsule() {
+        panels.toggleQuick(now: CACurrentMediaTime())
+        haptics.play(.snap)
     }
 
     var focusedWebContent: WebWindowContent? {

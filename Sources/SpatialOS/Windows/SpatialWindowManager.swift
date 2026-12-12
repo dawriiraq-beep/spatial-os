@@ -32,6 +32,9 @@ final class SpatialWindowManager {
     var autoArrange = true
     /// ARKit tracking is limited / relocalizing: windows are held in place and cannot be dragged.
     var isFrozen = false
+    /// The viewer is a head (VR headset), not a phone held at chest height: content sits on the ergonomic
+    /// eye line (a little below eye level) instead of level with the camera.
+    @ObservationIgnored var headMounted = false
 
     // MARK: Collaborators
     let haptics: HapticsEngine
@@ -39,6 +42,9 @@ final class SpatialWindowManager {
     @ObservationIgnored var bindings: [SpatialSceneBinding] = []
     @ObservationIgnored var onRequestKeyboard: (@MainActor (SpatialWindow) -> Void)?
     @ObservationIgnored var onRequestTrackpad: (@MainActor (SpatialWindow) -> Void)?
+    /// Ornament: voice search / address field for a web window.
+    @ObservationIgnored var onRequestVoiceSearch: (@MainActor (SpatialWindow) -> Void)?
+    @ObservationIgnored var onRequestAddress: (@MainActor (SpatialWindow) -> Void)?
     @ObservationIgnored var onWindowsChanged: (@MainActor () -> Void)?
     /// A window finished moving (drag end, arrange, recenter): re-anchor it in the real room.
     @ObservationIgnored var onWindowRemoved: (@MainActor (SpatialWindow) -> Void)?
@@ -97,7 +103,30 @@ final class SpatialWindowManager {
         return window(focusedID)?.id ?? windows.last?.id
     }
 
-    var focusedWindow: SpatialWindow? { window(focusedID) ?? window(gazeWindowID) ?? windows.last }
+    var focusedWindow: SpatialWindow? {
+        if let w = window(focusedID), w.isShown { return w }
+        if let w = window(gazeWindowID), w.isShown { return w }
+        return windows.last { $0.isShown }
+    }
+
+    // MARK: Ergonomics
+
+    /// Height of content centred `distance` metres away: on the comfortable eye line — about 8° below eye level
+    /// in the headset (visionOS places windows slightly below the horizon so the neck stays relaxed), and just
+    /// under the camera when the phone is held in the hand.
+    func eyeLineY(viewerY: Float, distance: Float) -> Float {
+        headMounted ? viewerY - distance * Self.eyeLineDropTangent : viewerY - 0.05
+    }
+
+    /// tan(8°).
+    static let eyeLineDropTangent: Float = 0.1405
+
+    /// Dynamic distance scaling: a window pushed away grows (and one pulled closer shrinks) by the ratio of the
+    /// distances, so it keeps the same angular size and stays readable at any depth.
+    private func applyDistanceScaling(_ w: SpatialWindow, from oldDistance: Float, to newDistance: Float) {
+        guard oldDistance > 0.05, newDistance > 0.05 else { return }
+        w.targetScale = (w.targetScale * newDistance / oldDistance).clamped(to: 0.35...3.0)
+    }
 
     /// Window that shows `content` (identity match).
     func window(containing content: AnyObject) -> SpatialWindow? {
@@ -121,10 +150,18 @@ final class SpatialWindowManager {
         add(kind: .mirror, content: content, width: 1.25, viewer: viewer)
     }
 
+    /// The gallery window (one at a time).
+    @discardableResult
+    func openMedia(content: MediaWindowContent, viewer: ViewerPose) -> SpatialWindow {
+        add(kind: .media, content: content, width: 1.4, viewer: viewer)
+    }
+
     private func add(kind: WindowKind, content: WindowContent, width: Float, viewer: ViewerPose,
                      id: UUID = UUID(), position: SIMD3<Float>? = nil, orientation: simd_quatf? = nil) -> SpatialWindow {
         let forward = viewer.horizontalForward
-        let spawn = position ?? (viewer.position + forward * 1.6 + SIMD3<Float>(0, -0.05, 0))
+        var defaultSpawn = viewer.position + forward * 1.6
+        defaultSpawn.y = eyeLineY(viewerY: viewer.position.y, distance: 1.6)
+        let spawn = position ?? defaultSpawn
         let facing = orientation ?? yawFacing(viewer.position - spawn)
         let window = SpatialWindow(id: id, kind: kind, content: content, width: width, position: spawn, orientation: facing)
         window.lastInteraction = CACurrentMediaTime()
@@ -179,14 +216,53 @@ final class SpatialWindowManager {
     /// Tidy: every free window side by side on a comfortable arc in front of the viewer, no overlaps
     /// (spring-animated into place, re-anchored in the room afterwards).
     func tidy(viewer: ViewerPose) {
+        for w in windows where w.isMinimized { w.isMinimized = false }
+        revision += 1
         arrangeInArc(viewer: viewer)
+    }
+
+    // MARK: Minimize / restore
+
+    /// Ornament "minimize": the window folds away (hidden, not hit-testable, its page keeps playing quietly).
+    func minimize(_ id: UUID, viewer: ViewerPose) {
+        guard let w = window(id), !w.isMinimized else { return }
+        if w.isCinema { toggleCinema(id, viewer: viewer) }
+        w.isMinimized = true
+        for (source, pointer) in pointers where pointer.windowID == id { pointers[source] = nil }
+        if gazeWindowID == id { gazeWindowID = nil }
+        if focusedID == id { focusedID = windows.last { $0.isShown }?.id }
+        haptics.play(.snap)
+        revision += 1
+        onWindowsChanged?()
+    }
+
+    /// Brings a (minimized) window back, in front of the viewer, focused.
+    func restoreWindow(_ id: UUID, viewer: ViewerPose) {
+        guard let w = window(id) else { return }
+        w.isMinimized = false
+        if w.isCinema {
+            focus(id)
+        } else {
+            let target = SIMD3<Float>(viewer.position.x, eyeLineY(viewerY: viewer.position.y, distance: 1.5), viewer.position.z)
+                + viewer.horizontalForward * 1.5
+            w.targetPosition = target
+            w.targetOrientation = yawFacing(viewer.position - target)
+            // Appear from where it is headed, not fly across the room.
+            w.position = target - viewer.horizontalForward * 0.25
+            w.velocity = .zero
+            focus(id)
+            onWindowSettled?(w)
+        }
+        haptics.play(.windowOpen)
+        revision += 1
+        onWindowsChanged?()
     }
 
     /// Lays all windows out on a horizontal arc centred on the viewer (multiple rows when crowded). Each
     /// window's angular span includes a gap; each row's height includes the glass capsule and grab pill that
     /// hang under the window, so neither windows nor their controls overlap.
     func arrangeInArc(viewer: ViewerPose) {
-        let items = windows.filter { !$0.isCinema && !$0.isPinned }
+        let items = windows.filter { !$0.isCinema && !$0.isPinned && !$0.isMinimized }
         guard !items.isEmpty else { return }
         let origin = viewer.position
         let forward = viewer.horizontalForward
@@ -223,8 +299,9 @@ final class SpatialWindowManager {
         let glassHeights: [Float] = rows.map { row in row.map { $0.geometry.height * $0.targetScale }.max() ?? 0.5 }
         let slotHeights: [Float] = rows.map { row in row.map { ($0.geometry.height + chrome) * $0.targetScale }.max() ?? 0.7 }
         let totalHeight = slotHeights.reduce(0, +) + Float(max(rows.count - 1, 0)) * rowGap
-        // Centre the glass (not the chrome) of a single row slightly below eye level.
-        let baseY = origin.y - 0.05 - (slotHeights.count == 1 ? (slotHeights[0] - glassHeights[0]) / 2 : 0)
+        // Centre the glass (not the chrome) of a single row on the comfortable eye line.
+        let baseY = eyeLineY(viewerY: origin.y, distance: radius)
+            - (slotHeights.count == 1 ? (slotHeights[0] - glassHeights[0]) / 2 : 0)
         var cursorY = baseY + totalHeight / 2
 
         for (rowIndex, row) in rows.enumerated() {
@@ -301,6 +378,7 @@ final class SpatialWindowManager {
         guard distance > 0.01 else { return }
         let newDistance = (distance + delta).clamped(to: 0.5...6)
         w.targetPosition = viewer.position + toWindow / distance * newDistance
+        applyDistanceScaling(w, from: distance, to: newDistance)
         if haptic { haptics.play(.tap) }
     }
 
@@ -310,17 +388,9 @@ final class SpatialWindowManager {
         let toWindow = w.targetPosition - viewer.position
         let current = simd_length(toWindow)
         guard current > 0.01 else { return }
-        w.targetPosition = viewer.position + toWindow / current * distance.clamped(to: 0.5...6)
-    }
-
-    /// Brings a window back in front of the viewer (smoothly, facing them).
-    func recenter(_ id: UUID, viewer: ViewerPose) {
-        guard let w = window(id), !w.isCinema, !w.isPinned else { return }
-        let target = viewer.position + viewer.horizontalForward * 1.5 + SIMD3<Float>(0, -0.05, 0)
-        w.targetPosition = target
-        w.targetOrientation = yawFacing(viewer.position - target)
-        haptics.play(.snap)
-        onWindowSettled?(w)
+        let newDistance = distance.clamped(to: 0.5...6)
+        w.targetPosition = viewer.position + toWindow / current * newDistance
+        applyDistanceScaling(w, from: current, to: newDistance)
     }
 
     /// Locks / unlocks a window in 3D space. Returns the new state.
@@ -338,15 +408,16 @@ final class SpatialWindowManager {
         guard let w = window(id) else { return }
         switch control {
         case .close: close(id)
-        case .recenter: recenter(id, viewer: viewer)
+        case .minimize: minimize(id, viewer: viewer)
         case .cinema: toggleCinema(id, viewer: viewer)
-        case .smaller: scale(id, by: 0.88, haptic: false)
-        case .larger: scale(id, by: 1.14, haptic: false)
         case .keyboard: onRequestKeyboard?(w)
         case .trackpad: onRequestTrackpad?(w)
-        case .back, .forward, .reload:
+        case .voiceSearch: onRequestVoiceSearch?(w)
+        case .address: onRequestAddress?(w)
+        case .back, .forward, .scrollTop, .library, .rewind, .playPause, .fastForward, .speed, .mute:
             w.content.perform(control)
         }
+        w.markBarDirty()
     }
 
     // MARK: Pointer interaction (touch, air pinch, trackpad)
@@ -386,12 +457,18 @@ final class SpatialWindowManager {
             pointers[source] = ActivePointer(windowID: w.id,
                                              mode: .resizeWindow(startScale: w.targetScale, startDistance: startDistance),
                                              distance: hit.distance, grabOffset: .zero, lastU: hit.u, lastV: hit.v)
+        case .corner where !w.isCinema && !w.isPinned && !isFrozen:
+            // ⌟ handle → resize, scaling by the distance from the window centre.
+            let startDistance = max(simd_length(hit.point - w.position), 0.05)
+            pointers[source] = ActivePointer(windowID: w.id,
+                                             mode: .resizeWindow(startScale: w.targetScale, startDistance: startDistance),
+                                             distance: hit.distance, grabOffset: .zero, lastU: hit.u, lastV: hit.v)
         case .grab where !w.isCinema && !w.isPinned && !isFrozen:
             // The white grab pill is the move handle: spring-damped follow.
             pointers[source] = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
                                              grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v,
                                              radius: simd_length(w.targetPosition - viewer.position))
-        case .grab:
+        case .grab, .corner:
             break
         case .bezel, .content:
             // Direct touch: the 3D hit point becomes the page's (x, y).
@@ -508,8 +585,10 @@ final class SpatialWindowManager {
         let snappedAzimuth = (azimuth / step).rounded() * step
         if abs(snappedAzimuth - azimuth) < step * 0.45 { snapped = true }
         var y = offset.y
-        if abs(y) < 0.12 { y = -0.05; snapped = true }
+        let comfortable = eyeLineY(viewerY: origin.y, distance: newR) - origin.y
+        if abs(y - comfortable) < 0.12 { y = comfortable; snapped = true }
         offset = SIMD3<Float>(sinf(snappedAzimuth) * newR, y, cosf(snappedAzimuth) * newR)
+        applyDistanceScaling(w, from: r, to: newR)
         w.targetPosition = origin + offset
         w.targetOrientation = yawFacing(origin - w.targetPosition)
         if snapped { haptics.play(.snap) }

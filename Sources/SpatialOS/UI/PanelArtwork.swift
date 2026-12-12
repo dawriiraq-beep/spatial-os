@@ -317,3 +317,97 @@ struct DockArtwork: View {
         .frame(width: c.width, height: c.height)
     }
 }
+
+// MARK: Palm-flip quick capsule (visionOS) — time, battery, immersion, VR mode
+
+struct QuickCapsuleState: Equatable {
+    var time: String
+    var batteryPercent: Int
+    var charging: Bool
+    var immersionPercent: Int
+    var vrActive: Bool
+}
+
+enum QuickCapsuleLayout {
+    static let canvas = CGSize(width: 1240, height: 180)
+    /// Physical size (same aspect as the canvas).
+    static let panelSize = SIMD2<Float>(0.62, 0.09)
+
+    static let immersionMinus = CGRect(x: 452, y: 30, width: 120, height: 120)
+    static let immersionPlus = CGRect(x: 700, y: 30, width: 120, height: 120)
+    static let vr = CGRect(x: 846, y: 30, width: 170, height: 120)
+    static let home = CGRect(x: 1026, y: 30, width: 96, height: 120)
+    static let close = CGRect(x: 1128, y: 30, width: 96, height: 120)
+
+    static func buttons() -> [PanelButton] {
+        func normalized(_ r: CGRect) -> CGRect {
+            CGRect(x: r.minX / canvas.width, y: r.minY / canvas.height, width: r.width / canvas.width, height: r.height / canvas.height)
+        }
+        return [
+            PanelButton(id: "quick-imm-", rect: normalized(immersionMinus)),
+            PanelButton(id: "quick-imm+", rect: normalized(immersionPlus)),
+            PanelButton(id: "quick-vr", rect: normalized(vr)),
+            PanelButton(id: "quick-home", rect: normalized(home)),
+            PanelButton(id: "quick-close", rect: normalized(close))
+        ]
+    }
+}
+
+struct QuickCapsuleArtwork: View {
+    let state: QuickCapsuleState
+    let highlight: String?
+
+    var body: some View {
+        let c = QuickCapsuleLayout.canvas
+        let mid = c.height / 2
+        ZStack {
+            Text(state.time)
+                .font(.system(size: 58, weight: .semibold, design: .rounded))
+                .monospacedDigit()
+                .position(x: 140, y: mid)
+            HStack(spacing: 8) {
+                Image(systemName: state.charging ? "battery.100percent.bolt" : batterySymbol)
+                    .font(.system(size: 34, weight: .medium))
+                Text("\(state.batteryPercent)%").font(.system(size: 34, weight: .medium, design: .rounded)).monospacedDigit()
+            }
+            .position(x: 340, y: mid)
+            round("minus", id: "quick-imm-", rect: QuickCapsuleLayout.immersionMinus)
+            VStack(spacing: 0) {
+                Text("\(state.immersionPercent)%").font(.system(size: 38, weight: .bold, design: .rounded)).monospacedDigit()
+                Text("الانغماس").font(.system(size: 20, weight: .medium, design: .rounded)).opacity(0.75)
+            }
+            .position(x: (QuickCapsuleLayout.immersionMinus.maxX + QuickCapsuleLayout.immersionPlus.minX) / 2, y: mid)
+            round("plus", id: "quick-imm+", rect: QuickCapsuleLayout.immersionPlus)
+            HStack(spacing: 8) {
+                Image(systemName: "visionpro").font(.system(size: 34, weight: .semibold))
+                Text(state.vrActive ? "خروج" : "VR").font(.system(size: 30, weight: .semibold, design: .rounded))
+            }
+            .frame(width: QuickCapsuleLayout.vr.width, height: 96)
+            .background(Capsule().fill(Color.white.opacity(state.vrActive ? 0.42 : (highlight == "quick-vr" ? 0.30 : 0.16))))
+            .position(x: QuickCapsuleLayout.vr.midX, y: mid)
+            round("square.grid.2x2.fill", id: "quick-home", rect: QuickCapsuleLayout.home)
+            round("xmark", id: "quick-close", rect: QuickCapsuleLayout.close)
+        }
+        .foregroundStyle(.white)
+        .frame(width: c.width, height: c.height)
+    }
+
+    private var batterySymbol: String {
+        switch state.batteryPercent {
+        case ..<13: return "battery.0percent"
+        case ..<38: return "battery.25percent"
+        case ..<63: return "battery.50percent"
+        case ..<88: return "battery.75percent"
+        default: return "battery.100percent"
+        }
+    }
+
+    private func round(_ symbol: String, id: String, rect: CGRect) -> some View {
+        Image(systemName: symbol)
+            .font(.system(size: 34, weight: .bold))
+            .frame(width: 88, height: 88)
+            .background(Circle().fill(Color.white.opacity(highlight == id ? 0.34 : 0.16)))
+            .overlay(Circle().strokeBorder(Color.white.opacity(0.35), lineWidth: 1.2))
+            .position(x: rect.midX, y: rect.midY)
+    }
+}

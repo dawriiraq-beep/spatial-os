@@ -111,15 +111,15 @@ final class PanelVisual {
     }
 }
 
-/// Inside-out sphere (360° world), an interactive ripple floor for the water worlds, floating 3D particles and
-/// the world's key light (sun, moon, neon, or the IMAX screen itself).
+/// Inside-out sphere (360° environment), an interactive ripple floor for the water environments, floating 3D
+/// particles and the environment's key light (sun, moon, lamps).
 @MainActor
 final class EnvironmentVisual {
     let sphere = ModelEntity()
     let ground = ModelEntity()
     private var sphereMaterial: CustomMaterial?
     private var groundMaterial: CustomMaterial?
-    /// Floating 3D particles (pollen, embers, sparkles, spray, dust motes, rain) around the viewer.
+    /// Floating 3D particles (pollen, embers, spray, sparkles, dust motes) around the viewer.
     let particles = Entity()
     /// Key light: lights the window glass slabs and every lit material in the colour of the world.
     let light = DirectionalLight()
@@ -146,7 +146,7 @@ final class EnvironmentVisual {
         light.isEnabled = false
     }
 
-    /// Particle preset per world id (`ImmersiveEnvironment.rawValue`).
+    /// Particle preset per environment id (`ImmersiveEnvironment.rawValue`). The dark cinema never shows any.
     private func configureParticles(for id: Int) {
         var e = ParticleEmitterComponent()
         e.emitterShape = .box
@@ -157,49 +157,37 @@ final class EnvironmentVisual {
         e.mainEmitter.opacityCurve = .quickFadeInOut
         e.mainEmitter.spreadingAngle = .pi
         switch id {
-        case 0:   // Alpine Lake Dawn: golden pollen drifting in the first light
+        case ImmersiveEnvironment.lake.rawValue:            // golden pollen drifting in the first light
             e.mainEmitter.birthRate = 18
             e.mainEmitter.size = 0.012
             e.mainEmitter.color = .evolving(start: .single(UIColor(red: 1, green: 0.85, blue: 0.6, alpha: 1)),
                                             end: .single(UIColor(red: 1, green: 0.6, blue: 0.5, alpha: 0)))
             e.mainEmitter.acceleration = SIMD3<Float>(0.01, 0.006, 0)
-        case 1:   // Desert Night Stars: warm embers rising from an unseen campfire
+        case ImmersiveEnvironment.starryNight.rawValue:     // warm embers rising from an unseen campfire
             e.mainEmitter.birthRate = 22
             e.mainEmitter.size = 0.014
             e.mainEmitter.lifeSpan = 5
             e.mainEmitter.color = .evolving(start: .single(UIColor(red: 1, green: 0.7, blue: 0.3, alpha: 1)),
                                             end: .single(UIColor(red: 1, green: 0.25, blue: 0.1, alpha: 0)))
             e.mainEmitter.acceleration = SIMD3<Float>(0, 0.05, 0)
-        case 2:   // Above the Clouds: glittering golden sparkles in the sun
-            e.mainEmitter.birthRate = 26
-            e.mainEmitter.size = 0.010
-            e.mainEmitter.color = .evolving(start: .single(UIColor(red: 1, green: 0.92, blue: 0.7, alpha: 1)),
-                                            end: .single(UIColor(red: 1, green: 0.75, blue: 0.45, alpha: 0)))
-            e.mainEmitter.acceleration = SIMD3<Float>(0.02, 0, 0)
-        case 3:   // Tropical Lagoon: sun glints and sea spray
+        case ImmersiveEnvironment.beach.rawValue:           // sun glints and sea spray on the breeze
             e.mainEmitter.birthRate = 16
             e.mainEmitter.size = 0.011
             e.mainEmitter.color = .evolving(start: .single(UIColor(red: 0.9, green: 1, blue: 1, alpha: 1)),
                                             end: .single(UIColor(red: 0.5, green: 0.95, blue: 1, alpha: 0)))
             e.mainEmitter.acceleration = SIMD3<Float>(0.015, 0.004, 0)
-        case 4:   // IMAX Theater: dust motes in the projector beam
-            e.mainEmitter.birthRate = 22
-            e.mainEmitter.size = 0.012
-            e.mainEmitter.color = .evolving(start: .single(.white), end: .single(.gray))
-            e.mainEmitter.acceleration = SIMD3<Float>(0, 0.01, 0)
-        default:  // Rainy Neon Loft: rain falling past the balcony
-            e.emitterShapeSize = SIMD3<Float>(8, 0.2, 8)
-            e.emissionDirection = SIMD3<Float>(0, -1, 0)
-            e.speed = 3.2
-            e.mainEmitter.spreadingAngle = 0.04
-            e.mainEmitter.birthRate = 420
-            e.mainEmitter.lifeSpan = 1.4
-            e.mainEmitter.size = 0.005
-            e.mainEmitter.opacityCurve = .linearFadeOut
-            e.mainEmitter.blendMode = .alpha
-            e.mainEmitter.color = .evolving(start: .single(UIColor(red: 0.75, green: 0.85, blue: 1, alpha: 0.9)),
-                                            end: .single(UIColor(red: 0.6, green: 0.7, blue: 0.95, alpha: 0)))
-            e.mainEmitter.acceleration = SIMD3<Float>(0, -4.5, 0)
+        case ImmersiveEnvironment.seaSunrise.rawValue:      // golden sparkles in the low sun
+            e.mainEmitter.birthRate = 24
+            e.mainEmitter.size = 0.010
+            e.mainEmitter.color = .evolving(start: .single(UIColor(red: 1, green: 0.85, blue: 0.6, alpha: 1)),
+                                            end: .single(UIColor(red: 1, green: 0.6, blue: 0.35, alpha: 0)))
+            e.mainEmitter.acceleration = SIMD3<Float>(0.02, 0, 0)
+        default:                                            // luxury lounge: warm dust motes in the lamp light
+            e.mainEmitter.birthRate = 14
+            e.mainEmitter.size = 0.009
+            e.mainEmitter.color = .evolving(start: .single(UIColor(red: 1, green: 0.88, blue: 0.7, alpha: 0.9)),
+                                            end: .single(UIColor(red: 1, green: 0.7, blue: 0.45, alpha: 0)))
+            e.mainEmitter.acceleration = SIMD3<Float>(0, 0.008, 0)
         }
         particles.components.set(e)
         particleWorld = id
@@ -208,13 +196,12 @@ final class EnvironmentVisual {
     func sync(_ state: EnvironmentState) {
         let active = state.id != nil && state.immersion > 0.003 && sphereMaterial != nil
         sphere.isEnabled = active
-        let showParticles = active && state.immersion > 0.1 && ThermalGovernor.shared.particlesEnabled
+        let showParticles = active && state.particlesAllowed && state.immersion > 0.1
+            && ThermalGovernor.shared.particlesEnabled
         particles.isEnabled = showParticles
         if showParticles, let id = state.id {
             if particleWorld != id { configureParticles(for: id) }
-            // Rain falls from above the head; everything else floats around it.
-            let lift: Float = id == ImmersiveEnvironment.rainyNeon.rawValue ? 2.6 : 0.3
-            particles.position = SIMD3<Float>(state.viewer.x, state.viewer.y + lift, state.viewer.z)
+            particles.position = SIMD3<Float>(state.viewer.x, state.viewer.y + 0.3, state.viewer.z)
         }
         let showGround = active && state.waterFloor && groundMaterial != nil
         ground.isEnabled = showGround
@@ -223,12 +210,9 @@ final class EnvironmentVisual {
 
         sphere.position = state.viewer
         sphere.orientation = state.heading
-        // x, y, z: packed IMAX ambilight (left, centre, right); w: id * 2 + immersion.
-        let sphereParams = SIMD4<Float>(state.packedAmbilight.x, state.packedAmbilight.y, state.packedAmbilight.z,
-                                        Float(id) * 2 + state.immersion)
-        if var m = sphereMaterial, sphereParams != lastSphere,
-           abs(sphereParams.w - lastSphere.w) > 0.002 || sphereParams.x != lastSphere.x
-            || sphereParams.y != lastSphere.y || sphereParams.z != lastSphere.z {
+        // w: id * 2 + immersion (x, y, z unused).
+        let sphereParams = SIMD4<Float>(0, 0, 0, Float(id) * 2 + state.immersion)
+        if var m = sphereMaterial, abs(sphereParams.w - lastSphere.w) > 0.002 {
             lastSphere = sphereParams
             m.custom.value = sphereParams
             sphereMaterial = m
@@ -247,7 +231,7 @@ final class EnvironmentVisual {
         }
     }
 
-    /// Fades the world's key light in with the immersion level (IMAX: the screen's colour and brightness).
+    /// Fades the environment's key light in with the immersion level.
     private func syncLight(_ state: EnvironmentState, active: Bool) {
         let lux = active ? state.lightLux * min(state.immersion * 1.2, 1) : 0
         light.isEnabled = lux > 1

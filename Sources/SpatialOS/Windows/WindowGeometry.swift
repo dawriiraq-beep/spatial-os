@@ -119,24 +119,41 @@ enum WindowGeometry: Equatable, Sendable {
     }
 }
 
-/// Layout of the floating glass control bar that hangs below every window.
+/// Layout of the floating glass ornament (visionOS-style capsule of controls) under every window, its grab
+/// pill and the ⌟ corner resize handle. Metres; 1 pt ≈ 1 mm at arm's length.
 enum ControlBarLayout {
-    static let width: Float = 0.90
-    static let height: Float = 0.09
-    static let gap: Float = 0.05
-    /// Fraction of the bar (from the left) reserved for the title.
-    static let titleFraction: Float = 0.27
-    static let slotsStart: Float = 0.29
-    static let slotsEnd: Float = 0.985
-    static let pixelSize = CGSize(width: 1800, height: 180)
-    static let grabWidth: Float = 0.34
-    static let grabHeight: Float = 0.026
-    static let grabHitWidth: Float = 0.75
-    static let grabHitHeight: Float = 0.10
+    static let height: Float = 0.064
+    /// Ornament floats 20 pt below the window's bottom edge.
+    static let gap: Float = 0.02
+    /// Width of one control slot, and the capsule's end padding.
+    static let slotWidth: Float = 0.068
+    static let padding: Float = 0.022
+    /// Artwork resolution: pixels per metre of the ornament texture.
+    static let pixelsPerMetre: Float = 2000
+    static let grabGap: Float = 0.04
+    static let grabWidth: Float = 0.30
+    static let grabHeight: Float = 0.024
+    static let grabHitWidth: Float = 0.62
+    static let grabHitHeight: Float = 0.08
+    /// ⌟ handle: drawn size, how far it tucks in over the corner, hit box.
+    static let cornerSize: Float = 0.07
+    static let cornerOverlap: Float = 0.012
+    static let cornerHitSize: Float = 0.11
+
+    static func width(count: Int) -> Float {
+        Float(max(count, 1)) * slotWidth + padding * 2
+    }
+
+    /// Fraction of the capsule's width where the slots start / end.
+    static func slotRange(count: Int) -> ClosedRange<Float> {
+        let w = width(count: count)
+        return (padding / w)...(1 - padding / w)
+    }
 
     static func slotIndex(forU u: Float, count: Int) -> Int? {
-        guard count > 0, u >= slotsStart, u <= slotsEnd else { return nil }
-        let rel = (u - slotsStart) / (slotsEnd - slotsStart)
+        let range = slotRange(count: count)
+        guard count > 0, range.contains(u) else { return nil }
+        let rel = (u - range.lowerBound) / (range.upperBound - range.lowerBound)
         return min(Int(rel * Float(count)), count - 1)
     }
 }

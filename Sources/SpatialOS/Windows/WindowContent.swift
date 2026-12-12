@@ -28,4 +28,14 @@ protocol WindowContent: AnyObject {
     /// 0…1 volume multiplier supplied by the spatial audio engine.
     func setSpatialGain(_ gain: Float)
     var persistedURL: String? { get }
+
+    /// The control is "on" (drawn highlighted in the ornament), e.g. playing / muted.
+    func isActive(_ control: WindowControl) -> Bool
+    /// Text drawn instead of the control's glyph (e.g. playback speed), nil for the glyph.
+    func label(for control: WindowControl) -> String?
+}
+
+extension WindowContent {
+    func isActive(_ control: WindowControl) -> Bool { false }
+    func label(for control: WindowControl) -> String? { nil }
 }

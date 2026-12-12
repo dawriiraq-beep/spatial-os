@@ -25,8 +25,10 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     private(set) var canGoBack = false
     private(set) var canGoForward = false
 
+    /// visionOS-style ornament: minimize · to top · voice search · search / address · back · forward ·
+    /// giant cinema screen · close.
     var controls: [WindowControl] {
-        [.back, .reload, .keyboard, .cinema, .recenter, .smaller, .larger, .close]
+        [.minimize, .scrollTop, .voiceSearch, .address, .back, .forward, .cinema, .close]
     }
 
     var persistedURL: String? { webView.url?.absoluteString }
@@ -411,10 +413,25 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         switch control {
         case .back: if webView.canGoBack { webView.goBack() }
         case .forward: if webView.canGoForward { webView.goForward() }
-        case .reload:
-            if webView.url != nil { webView.reload() } else { webView.load(Self.request(service.homeURL)) }
+        case .scrollTop: scrollToTop()
         default: break
         }
+    }
+
+    /// "To top": the document (native scroll view, smooth) plus the inner scroller last touched and the page's
+    /// main / feed containers (YouTube, Instagram, ChatGPT keep their content in inner scrollers).
+    private func scrollToTop() {
+        velocity = .zero
+        pendingScroll = .zero
+        let sv = webView.scrollView
+        sv.setContentOffset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), animated: true)
+        let js = """
+        (function(){var o={top:0,behavior:'smooth'};try{window.scrollTo(o);}catch(e){window.scrollTo(0,0);}
+        var list=[window.__sosScroll].concat(Array.prototype.slice.call(
+          document.querySelectorAll('main,[role="main"],[role="feed"],#contents,#primary')));
+        list.forEach(function(el){if(el&&el.scrollTop>0){try{el.scrollTo(o);}catch(e){el.scrollTop=0;}}});})()
+        """
+        webView.evaluateJavaScript(js, completionHandler: nil)
     }
 
     func navigate(to text: String) {

@@ -4,7 +4,7 @@ import simd
 /// Embedded web apps. Raw values are persisted in the saved layout — never rename them.
 /// Case order is the order shown in the app library.
 enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
-    case youtube, instagram, tiktok, x, maps, messenger, whatsapp, chatgpt, browser
+    case youtube, instagram, tiktok, x, maps, messenger, whatsapp, chatgpt, browser, claude, gemini
 
     var id: String { rawValue }
 
@@ -19,6 +19,25 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         case .whatsapp: return "WhatsApp"
         case .chatgpt: return "ChatGPT"
         case .browser: return "Browser"
+        case .claude: return "Claude"
+        case .gemini: return "Gemini"
+        }
+    }
+
+    /// Label on the Arabic launcher.
+    var arabicTitle: String {
+        switch self {
+        case .youtube: return "يوتيوب"
+        case .instagram: return "إنستغرام"
+        case .tiktok: return "تيك توك"
+        case .x: return "إكس"
+        case .maps: return "الخرائط"
+        case .messenger: return "ماسنجر"
+        case .whatsapp: return "واتساب"
+        case .chatgpt: return "ChatGPT"
+        case .browser: return "المتصفح"
+        case .claude: return "Claude"
+        case .gemini: return "Gemini"
         }
     }
 
@@ -31,8 +50,10 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         case .maps: return "map.fill"
         case .messenger: return "bubble.left.and.bubble.right.fill"
         case .whatsapp: return "phone.bubble.left.fill"
-        case .chatgpt: return "sparkles"
+        case .chatgpt: return "bubble.left.and.text.bubble.right.fill"
         case .browser: return "safari.fill"
+        case .claude: return "sparkles"
+        case .gemini: return "wand.and.stars"
         }
     }
 
@@ -49,6 +70,8 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         case .whatsapp: string = "https://web.whatsapp.com/"
         case .chatgpt: string = "https://chatgpt.com/"
         case .browser: string = "https://www.google.com/"
+        case .claude: string = "https://claude.ai/new"
+        case .gemini: string = "https://gemini.google.com/app"
         }
         return URL(string: string) ?? URL(fileURLWithPath: "/")
     }
@@ -58,7 +81,8 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
     /// shape so their mobile layouts are not squeezed into a landscape box.
     var viewport: CGSize {
         switch self {
-        case .youtube, .browser, .maps, .chatgpt, .whatsapp, .messenger: return CGSize(width: 960, height: 600)
+        case .youtube, .browser, .maps, .chatgpt, .whatsapp, .messenger, .claude, .gemini:
+            return CGSize(width: 960, height: 600)
         case .tiktok, .instagram: return CGSize(width: 540, height: 960)
         case .x: return CGSize(width: 640, height: 960)
         }
@@ -68,7 +92,7 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
     /// Maps, TikTok's app-install wall); mobile layout for the portrait feeds (Instagram, X).
     var prefersDesktop: Bool {
         switch self {
-        case .youtube, .browser, .chatgpt, .whatsapp, .messenger, .maps, .tiktok: return true
+        case .youtube, .browser, .chatgpt, .whatsapp, .messenger, .maps, .tiktok, .claude, .gemini: return true
         case .instagram, .x: return false
         }
     }
@@ -85,7 +109,7 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
     var defaultWidth: Float {
         switch self {
         case .youtube, .browser, .maps: return 0.96
-        case .chatgpt, .whatsapp, .messenger: return 0.92
+        case .chatgpt, .whatsapp, .messenger, .claude, .gemini: return 0.92
         case .tiktok, .instagram, .x: return 0.52
         }
     }
@@ -102,6 +126,8 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
         case .whatsapp: return SIMD3(0.25, 0.85, 0.45)
         case .chatgpt: return SIMD3(0.35, 0.85, 0.70)
         case .browser: return SIMD3(0.35, 0.65, 1.0)
+        case .claude: return SIMD3(0.85, 0.47, 0.34)
+        case .gemini: return SIMD3(0.45, 0.55, 1.0)
         }
     }
 }
@@ -109,39 +135,67 @@ enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
 enum WindowKind: Sendable, Equatable {
     case web(WebService)
     case mirror
+    /// The gallery (photo library / picked media on the giant screen).
+    case media
 
     var persistenceKey: String {
         switch self {
         case .web(let s): return s.rawValue
         case .mirror: return "mirror"
+        case .media: return "media"
         }
     }
 }
 
+/// Buttons of a window's floating ornament (the glass capsule under it). Content decides which it shows.
 enum WindowControl: String, Sendable, CaseIterable, Hashable {
-    case back, forward, reload, smaller, larger, cinema, close, keyboard, trackpad, recenter
+    case minimize, scrollTop, voiceSearch, address, back, forward, cinema, close
+    case keyboard, trackpad
+    /// Gallery: back to the photo grid, and the player controls.
+    case library, rewind, playPause, fastForward, speed, mute
 
     var symbol: String {
         switch self {
+        case .minimize: return "minus"
+        case .scrollTop: return "arrow.up.to.line"
+        case .voiceSearch: return "mic.fill"
+        case .address: return "magnifyingglass"
         case .back: return "chevron.left"
         case .forward: return "chevron.right"
-        case .reload: return "arrow.clockwise"
-        case .smaller: return "minus"
-        case .larger: return "plus"
-        case .cinema: return "rectangle.curved.inset.filled"
+        case .cinema: return "arrow.up.left.and.arrow.down.right"
         case .close: return "xmark"
         case .keyboard: return "keyboard"
         case .trackpad: return "rectangle.and.hand.point.up.left.filled"
-        case .recenter: return "scope"
+        case .library: return "square.grid.3x3.fill"
+        case .rewind: return "gobackward.10"
+        case .playPause: return "play.fill"
+        case .fastForward: return "goforward.10"
+        case .speed: return "speedometer"
+        case .mute: return "speaker.wave.2.fill"
         }
     }
+
+    /// Symbol while the control is "on" (cinema screen showing, playing, muted).
+    var activeSymbol: String {
+        switch self {
+        case .cinema: return "arrow.down.right.and.arrow.up.left"
+        case .playPause: return "pause.fill"
+        case .mute: return "speaker.slash.fill"
+        default: return symbol
+        }
+    }
+
+    /// "On" is also shown as a bright glass disc behind the glyph (a toggle, not a state-changing glyph).
+    var highlightsWhenActive: Bool { self == .cinema || self == .mute }
 }
 
 enum HitRegion: Sendable, Equatable {
     case content
-    /// Small corner handle (drag to resize). The rest of the glass forwards touches to the page.
+    /// Small corner zone of the glass (drag to resize). The rest of the glass forwards touches to the page.
     case bezel
-    /// Wide white grab pill under the control capsule (drag handle).
+    /// White ⌟ resize handle just outside the bottom-right corner.
+    case corner
+    /// Wide white grab pill under the ornament (drag handle).
     case grab
     case bar(WindowControl?)
 }
@@ -268,12 +322,22 @@ final class SpatialWindow: Identifiable {
 
     // MARK: Hit testing
 
+    /// Width of this window's ornament capsule (depends on how many controls its content shows).
+    var barWidth: Float { ControlBarLayout.width(count: controls.count) }
+
+    /// The ornament floats `ControlBarLayout.gap` (20 pt ≈ 2 cm) below the window's bottom edge.
     var barLocalCenter: SIMD3<Float> {
         SIMD3<Float>(0, -(geometry.height / 2) - ControlBarLayout.gap - ControlBarLayout.height / 2, 0.012)
     }
 
     var grabLocalCenter: SIMD3<Float> {
-        SIMD3<Float>(0, barLocalCenter.y - ControlBarLayout.height / 2 - 0.05, 0.012)
+        SIMD3<Float>(0, barLocalCenter.y - ControlBarLayout.height / 2 - ControlBarLayout.grabGap, 0.012)
+    }
+
+    /// Centre of the ⌟ resize handle, just outside the bottom-right corner.
+    var cornerLocalCenter: SIMD3<Float> {
+        let inset = ControlBarLayout.cornerSize * 0.5 - ControlBarLayout.cornerOverlap
+        return SIMD3<Float>(geometry.width / 2 + inset, -geometry.height / 2 - inset, 0.008)
     }
 
     func hit(_ ray: Ray) -> WindowHit? {
@@ -292,11 +356,21 @@ final class SpatialWindow: Identifiable {
             best = WindowHit(windowID: id, distance: h.t, point: ray.point(at: h.t), u: h.u, v: h.v, region: region)
         }
 
-        // Control bar (always flat, hangs under the panel).
+        // ⌟ resize handle (flat windows only): a forgiving hit box around it.
+        if !geometry.isCurved {
+            let co = localOrigin - cornerLocalCenter
+            let size = ControlBarLayout.cornerHitSize
+            if let ch = WindowGeometry.intersectPlane(origin: co, direction: localDir, width: size, height: size),
+               best == nil || ch.t < (best?.distance ?? .greatestFiniteMagnitude) {
+                best = WindowHit(windowID: id, distance: ch.t, point: ray.point(at: ch.t), u: ch.u, v: ch.v, region: .corner)
+            }
+        }
+
+        // Ornament (always flat, floats under the panel).
         let c = barLocalCenter
         let o = localOrigin - c
         if let bh = WindowGeometry.intersectPlane(origin: o, direction: localDir,
-                                                  width: ControlBarLayout.width, height: ControlBarLayout.height),
+                                                  width: barWidth, height: ControlBarLayout.height),
            best == nil || bh.t < (best?.distance ?? .greatestFiniteMagnitude) {
             let controls = self.controls
             let idx = ControlBarLayout.slotIndex(forU: bh.u, count: controls.count)
