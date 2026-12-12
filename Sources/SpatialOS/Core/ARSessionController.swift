@@ -61,6 +61,8 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     @ObservationIgnored private var firstFrameUptime: TimeInterval?
     /// Session failures since launch: 1+ → no front-camera face gaze, 2+ → lean configuration only.
     @ObservationIgnored private var failureCount = 0
+    /// Uptime when the full configuration was last switched on (a stall right after it counts as a failure).
+    @ObservationIgnored private var fullFeaturesUptime: TimeInterval = 0
     /// Saved-map decision that arrived before the camera was live (applied when it is).
     @ObservationIgnored private var deferredMap: (map: ARWorldMap?, exists: Bool, hadData: Bool)?
     /// ARKit reported that camera access is denied.
@@ -133,6 +135,7 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     /// saved room if its map is ready).
     private func enableFullFeatures() {
         fullFeatures = true
+        fullFeaturesUptime = ProcessInfo.processInfo.systemUptime
         if let pending = deferredMap {
             deferredMap = nil
             applyLoadedMap(pending.map, fileExists: pending.exists, hadData: pending.hadData)
@@ -167,6 +170,9 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     /// camera, a resume that never delivered) — run the configuration again, with growing patience.
     func restartIfStalled(now: TimeInterval) -> Bool {
         guard isRunning, now - lastFrameUptime > watchdogTimeout else { return false }
+        // The camera went silent right after the extras were switched on: treat it like a session failure so
+        // the next upgrade drops the front camera (then everything) instead of stalling the same way again.
+        if fullFeatures, lastFrameUptime - fullFeaturesUptime < 6 { failureCount += 1 }
         lastFrameUptime = now
         watchdogTimeout = min(watchdogTimeout * 2, 24)
         // Back to the lean configuration: the camera first, the extras once it streams again.

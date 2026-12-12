@@ -331,15 +331,15 @@ final class AppModel {
             cameraAccessDenied = false
             ar.start(restoringSavedMap: true)
         case .notDetermined:
-            AVCaptureDevice.requestAccess(for: .video) { granted in
-                Task { @MainActor in
-                    let model = AppModel.shared
-                    if granted {
-                        model.cameraAccessDenied = false
-                        model.ar.start(restoringSavedMap: true)
-                    } else {
-                        model.cameraAccessDenied = true
-                    }
+            // Async form: AVFoundation answers on its own queue; we resume on the main actor.
+            Task { @MainActor [weak self] in
+                let granted = await AVCaptureDevice.requestAccess(for: .video)
+                guard let self else { return }
+                if granted {
+                    self.cameraAccessDenied = false
+                    self.ar.start(restoringSavedMap: true)
+                } else {
+                    self.cameraAccessDenied = true
                 }
             }
         case .denied, .restricted:
@@ -369,7 +369,7 @@ final class AppModel {
         case .active:
             audio.start()
             guard started else { return }
-            if cameraAccessDenied {
+            if cameraAccessDenied || ar.cameraDenied {
                 // The user may have just allowed the camera in Settings.
                 if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { startCameraWhenAuthorized() }
             } else if !arSuspended, !glassesActive, !vrActive, !showQRScanner {
