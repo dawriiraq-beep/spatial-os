@@ -73,8 +73,8 @@ final class WindowVisual {
     }
 
     func sync(window: SpatialWindow, lighting: RoomLighting) {
-        // Cinema mode shows only the cinema screen.
-        let visible = !window.isHiddenByCinema
+        // Cinema mode shows only the cinema screen; minimized windows are hidden.
+        let visible = window.isShown
         if root.isEnabled != visible { root.isEnabled = visible }
         guard visible else { return }
         root.transform = Transform(scale: SIMD3<Float>(repeating: window.scale),

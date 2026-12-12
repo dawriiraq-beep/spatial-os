@@ -17,7 +17,9 @@ struct SpatialRenderView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> ARView {
         let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
-        arView.backgroundColor = .black
+        // The camera feed is the base layer (`environment.background = .cameraFeed()` in `AppModel.attach`);
+        // no opaque colour of its own under it.
+        arView.backgroundColor = .clear
         arView.isMultipleTouchEnabled = true
         model.attach(arView: arView)
 

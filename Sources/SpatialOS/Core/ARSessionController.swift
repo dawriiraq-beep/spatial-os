@@ -76,6 +76,8 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     @ObservationIgnored var onCameraLive: (@MainActor () -> Void)?
     /// Called once tracking becomes normal after a (re)start so persisted windows can be restored.
     @ObservationIgnored var onReadyToRestoreLayout: (@MainActor () -> Void)?
+    /// ARKit lost the camera to another capture client (or the system). See `AppModel.cameraInterrupted`.
+    @ObservationIgnored var onInterrupted: (@MainActor () -> Void)?
 
     var enableFaceGaze = true
 
@@ -321,7 +323,10 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     }
 
     nonisolated func sessionWasInterrupted(_ session: ARSession) {
-        MainActor.assumeIsolated { self.statusMessage = "AR session interrupted." }
+        MainActor.assumeIsolated {
+            self.statusMessage = "AR session interrupted."
+            self.onInterrupted?()
+        }
     }
 
     nonisolated func sessionInterruptionEnded(_ session: ARSession) {

@@ -141,11 +141,9 @@ final class SpatialWindowManager {
         }
         windows.append(window)
         content.start()
-        audio.register(windowID: window.id)
         focusedID = window.id
         revision += 1
         haptics.play(.windowOpen)
-        audio.play(.open, at: window.position, windowID: window.id)
         if autoArrange && position == nil { arrangeInArc(viewer: viewer) }
         onWindowSettled?(window)
         onWindowsChanged?()
@@ -156,9 +154,7 @@ final class SpatialWindowManager {
         guard let index = windows.firstIndex(where: { $0.id == id }) else { return }
         let window = windows.remove(at: index)
         onWindowRemoved?(window)
-        audio.play(.close, at: window.position, windowID: window.id)
         window.content.stop()
-        audio.unregister(windowID: window.id)
         for (source, pointer) in pointers where pointer.windowID == id { pointers[source] = nil }
         if focusedID == id { focusedID = windows.last?.id }
         if gazeWindowID == id { gazeWindowID = nil }
@@ -250,7 +246,6 @@ final class SpatialWindowManager {
             }
         }
         haptics.play(.snap)
-        if let f = focusedWindow { audio.play(.snap, at: f.targetPosition, windowID: f.id) }
         for w in items { onWindowSettled?(w) }
     }
 
@@ -339,14 +334,14 @@ final class SpatialWindowManager {
     }
 
     func perform(_ control: WindowControl, on id: UUID, viewer: ViewerPose) {
+        // No haptic here: the caller already gave the one soft click (pinch / touch down, dwell, volume button).
         guard let w = window(id) else { return }
-        haptics.play(.tap)
         switch control {
         case .close: close(id)
         case .recenter: recenter(id, viewer: viewer)
         case .cinema: toggleCinema(id, viewer: viewer)
-        case .smaller: scale(id, by: 0.88)
-        case .larger: scale(id, by: 1.14)
+        case .smaller: scale(id, by: 0.88, haptic: false)
+        case .larger: scale(id, by: 1.14, haptic: false)
         case .keyboard: onRequestKeyboard?(w)
         case .trackpad: onRequestTrackpad?(w)
         case .back, .forward, .reload:
@@ -476,7 +471,6 @@ final class SpatialWindowManager {
         guard let a = pointers[source] else { return }
         pointers[source] = nil
         guard let w = window(a.windowID) else { return }
-        haptics.play(.pinchUp)
         switch a.mode {
         case .dragWindow:
             snapToGrid(w, viewer: viewer)
@@ -518,10 +512,7 @@ final class SpatialWindowManager {
         offset = SIMD3<Float>(sinf(snappedAzimuth) * newR, y, cosf(snappedAzimuth) * newR)
         w.targetPosition = origin + offset
         w.targetOrientation = yawFacing(origin - w.targetPosition)
-        if snapped {
-            haptics.play(.snap)
-            audio.play(.snap, at: w.targetPosition, windowID: w.id)
-        }
+        if snapped { haptics.play(.snap) }
     }
 
     // MARK: Frame update
@@ -535,7 +526,8 @@ final class SpatialWindowManager {
     func tick(dt: Float, now: CFTimeInterval, viewer: ViewerPose, gazeRay: Ray, lighting: RoomLighting,
               panels: [SpatialPanel] = [], environment: EnvironmentState = .none,
               dwell: Float = 0, reticleScale: Float = 1, reticleOverride: SIMD3<Float>? = nil,
-              reticleFallbackDistance: Float? = nil, reticlePinch: Float = 0, reticleHandCursor: Bool = false) {
+              reticleFallbackDistance: Float? = nil, reticlePinch: Float = 0, reticleHandCursor: Bool = false,
+              handCursorPoint: SIMD3<Float>? = nil, handCursorPinch: Float = 0) {
         lastViewer = viewer
         lastLighting = lighting
         let poseK = smoothingFactor(rate: 14, dt: dt)
@@ -556,9 +548,8 @@ final class SpatialWindowManager {
                 gazeWindowID = candidate
                 dwellCandidate = nil
                 dwellTime = 0
-                if let id = candidate, let w = window(id) {
+                if candidate != nil {
                     haptics.play(.gazeFocus)
-                    audio.play(.focus, at: w.position, windowID: id)
                 }
             }
         } else {
@@ -604,9 +595,14 @@ final class SpatialWindowManager {
             dwell: dwell,
             sizeScale: reticleScale,
             handCursor: reticleHandCursor)
+        // Second ring for the air hand (VR headset), alongside the gaze reticle.
+        let handCursor = handCursorPoint.map { point in
+            ReticleState(point: point, normal: simd_normalize(viewer.position - point), viewer: viewer.position,
+                         pinch: handCursorPinch, dwell: 0, sizeScale: reticleScale, handCursor: true)
+        }
         for binding in bindings {
-            binding.sync(windows: windows, lighting: lighting, reticle: reticle, panels: panels, environment: environment,
-                         cinemaDim: cinemaDim)
+            binding.sync(windows: windows, lighting: lighting, reticle: reticle, handCursor: handCursor, panels: panels,
+                         environment: environment, cinemaDim: cinemaDim)
         }
     }
 

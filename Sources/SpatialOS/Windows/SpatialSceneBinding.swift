@@ -130,12 +130,16 @@ final class SpatialSceneBinding {
     private var visuals: [UUID: WindowVisual] = [:]
     private var panelVisuals: [String: PanelVisual] = [:]
     private let reticle: ReticleEntity
+    /// VR headset: the air-hand cursor ring, drawn in addition to the head-gaze reticle (both are world-space
+    /// entities, so each eye renders them at exactly the same 3D point).
+    private let handReticle: ReticleEntity
     private let environment: EnvironmentVisual
     private let dimmer: CinemaDimmer
 
     init(isPrimary: Bool) {
         self.isPrimary = isPrimary
         reticle = ReticleEntity(sortGroup: sortGroup)
+        handReticle = ReticleEntity(sortGroup: sortGroup)
         environment = EnvironmentVisual(sortGroup: sortGroup)
         dimmer = CinemaDimmer(sortGroup: sortGroup)
         root.name = isPrimary ? "spatial-root-primary" : "spatial-root-external"
@@ -145,9 +149,11 @@ final class SpatialSceneBinding {
         root.addChild(environment.light)
         root.addChild(dimmer.entity)
         root.addChild(reticle.entity)
+        root.addChild(handReticle.entity)
     }
 
     func sync(windows: [SpatialWindow], lighting: RoomLighting, reticle state: ReticleState,
+              handCursor: ReticleState? = nil,
               panels: [SpatialPanel] = [], environment envState: EnvironmentState = .none, cinemaDim: Float = 0) {
         environment.sync(envState)
         dimmer.update(dim: cinemaDim, viewer: state.viewer)
@@ -192,5 +198,12 @@ final class SpatialSceneBinding {
 
         reticle.update(point: state.point, normalTowardViewer: state.normal, viewer: state.viewer,
                        pinch: state.pinch, dwell: state.dwell, sizeScale: state.sizeScale, handCursor: state.handCursor)
+        if let hand = handCursor {
+            handReticle.update(point: hand.point, normalTowardViewer: hand.normal, viewer: hand.viewer,
+                               pinch: hand.pinch, dwell: 0, sizeScale: hand.sizeScale, handCursor: true)
+        } else {
+            handReticle.update(point: nil, normalTowardViewer: state.normal, viewer: state.viewer,
+                               pinch: 0, dwell: 0, sizeScale: 1, handCursor: true)
+        }
     }
 }

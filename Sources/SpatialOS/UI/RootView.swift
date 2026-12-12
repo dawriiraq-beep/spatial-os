@@ -60,7 +60,9 @@ struct RootView: View {
                 .allowsHitTesting(false)
             }
         }
-        .background(Color.black)
+        // Nothing opaque behind / over the live camera: the AR view is the base layer. Black only where the
+        // phone screen is not the room view (VR headset, USB-C glasses).
+        .background(model.vrActive || model.glassesActive ? Color.black : Color.clear)
         .animation(.smooth(duration: 0.25), value: model.keyboardTarget != nil)
         .animation(.smooth(duration: 0.25), value: model.toast)
         .animation(.smooth(duration: 0.25), value: model.trackpadTarget)

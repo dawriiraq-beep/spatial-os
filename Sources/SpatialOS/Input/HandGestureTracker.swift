@@ -249,6 +249,27 @@ final class HandGestureTracker {
         }
     }
 
+    /// VR headset path (ARKit paused): a raw back-camera buffer from `HandCameraFeed`, sensor-native orientation.
+    /// There is no camera image on screen to map onto, so points are reported in `viewport` units of the
+    /// sensor image itself (identity display transform: x right, y down, top-left origin); `AppModel` turns
+    /// them into rays with the camera's field of view.
+    func submit(pixelBuffer: UncheckedBox<CVPixelBuffer>, timestamp: TimeInterval, orientation: UIInterfaceOrientation,
+                viewport: CGSize) {
+        guard isEnabled, !inFlight, viewport.width > 0, viewport.height > 0 else { return }
+        guard timestamp - lastSubmit >= interval * 0.9 else { return }
+        lastSubmit = timestamp
+        inFlight = true
+        let interface: UIInterfaceOrientation = orientation == .unknown ? .landscapeRight : orientation
+        worker.process(buffer: pixelBuffer, orientation: HandVisionWorker.imageOrientation(for: interface),
+                       displayTransform: .identity, viewport: viewport, timestamp: timestamp) { [weak self] result in
+            Task { @MainActor in
+                guard let self else { return }
+                self.inFlight = false
+                self.handle(result)
+            }
+        }
+    }
+
     func reset() {
         if isTwoHand { onTwoHandEnded?() }
         if isPinching, let c = cursor { onPinchCancelled?(c) }
@@ -265,6 +286,9 @@ final class HandGestureTracker {
         palmStart = nil
         palmFired = false
         lastSeparation = 0
+        // The next frame may come from the other camera source (ARKit ↔ VR feed) with its own clock.
+        lastSubmit = 0
+        lostFrames = 0
         onHover?(nil)
     }
 

@@ -178,6 +178,11 @@ final class SpatialWindow: Identifiable {
     var targetScale: Float = 1
     /// Another window is in cinema mode: this one is hidden and not hit-testable until cinema ends.
     var isHiddenByCinema = false
+    /// Minimized from its ornament: hidden and not hit-testable (its page keeps playing quietly); restored from
+    /// the launcher's Open Windows tab or "Arrange in front of me".
+    var isMinimized = false
+    /// Neither minimized nor hidden behind a cinema screen.
+    var isShown: Bool { !isHiddenByCinema && !isMinimized }
 
     private(set) var geometry: WindowGeometry
     private(set) var geometryRevision = 0
@@ -272,7 +277,7 @@ final class SpatialWindow: Identifiable {
     }
 
     func hit(_ ray: Ray) -> WindowHit? {
-        guard !isHiddenByCinema else { return nil }
+        guard isShown else { return nil }
         let inv = simd_inverse(orientation)
         let localOrigin = (inv.act(ray.origin - position)) / scale
         let localDir = inv.act(ray.direction) / scale

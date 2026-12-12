@@ -84,7 +84,21 @@ final class AppModel {
     @ObservationIgnored private var dwellElapsed: Float = 0
     @ObservationIgnored private var dwellCooldownUntil: CFTimeInterval = 0
     @ObservationIgnored private var occlusionEnabled = true
-    @ObservationIgnored private var preVRHandsEnabled = true
+    /// Back camera for air hands inside the VR headset, where ARKit is paused (see `HandCameraFeed`).
+    @ObservationIgnored private let handFeed = HandCameraFeed()
+    /// Horizontal field of view of the VR hand camera (degrees), reported with every frame.
+    @ObservationIgnored private var vrCameraFOV: Float = 68
+    /// The VR hand camera is being released: ARKit must not start before it has been.
+    @ObservationIgnored private var cameraHandoffPending = false
+    /// Uptime when the Camera Control sliders' capture session was started (0 = never).
+    @ObservationIgnored private var cameraControlsStartTime: CFTimeInterval = 0
+    /// The sliders' session interrupted ARKit once: it stays off so the live room always wins.
+    @ObservationIgnored private var cameraControlsRevoked = false
+    @ObservationIgnored private var lastGazeClick: CFTimeInterval = 0
+    /// World ray of the air hand in the VR headset this frame (nil when no hand is visible).
+    @ObservationIgnored private var vrHandRayNow: Ray?
+    /// Hand points from the VR feed are reported in units of its 640×480 sensor image.
+    static let vrHandViewport = CGSize(width: 640, height: 480)
     /// Gaze dwell needed to click a control (keyboard keys are faster, see `updateDwell`).
     static let dwellDuration: Float = 1.2
     /// CoreMotion head pose — runs only while ARKit is suspended (VR, fully immersive worlds). In AR mode the
@@ -142,13 +156,16 @@ final class AppModel {
             }
         }
         ar.onCameraLive = { [weak self] in
-            guard let self, !self.cameraControlsStarted else { return }
+            guard let self, !self.cameraControlsStarted, !self.cameraControlsRevoked else { return }
             self.cameraControlsStarted = true
             Task { @MainActor [weak self] in
                 try? await Task.sleep(for: .seconds(1.5))
-                self?.cameraControl.configureControls(depth: 1.6, immersionIndex: 0)
+                guard let self, !self.cameraControlsRevoked else { return }
+                self.cameraControlsStartTime = CACurrentMediaTime()
+                self.cameraControl.configureControls(depth: 1.6, immersionIndex: 0)
             }
         }
+        ar.onInterrupted = { [weak self] in self?.cameraInterrupted() }
         ar.onReadyToRestoreLayout = { [weak self] in
             guard let self else { return }
             Task { await self.windows.restoreLayout(viewer: self.currentViewer) }
@@ -157,10 +174,7 @@ final class AppModel {
         // Air pinch is its own pointer stream (`.hand`), independent of fingers on the screen (`.touch`).
         hands.onPinchBegan = { [weak self] p in
             guard let self else { return }
-            // Glass click + light haptic on every air pinch.
-            let v = self.currentViewer
-            self.audio.playUI(.glassClick, at: v.position + v.forward * 0.6)
-            self.haptics.play(.pinchDown)
+            // Silent: the pointer path gives exactly one soft haptic click (no sound, ever).
             self.handPinchPromoted = false
             self.pointerBegan(screenPoint: p, source: .hand)
         }
@@ -372,6 +386,7 @@ final class AppModel {
         switch phase {
         case .background:
             motionHead.stop()
+            if vrActive { handFeed.stop {} }
             Task {
                 await ar.saveWorldMap()
                 await windows.saveLayout()
@@ -381,6 +396,7 @@ final class AppModel {
             guard started else { return }
             // Gyro only while ARKit is off: continue the head from where it was (same heading).
             if arSuspended { motionHead.start(from: motionHead.pose) }
+            if vrActive { startVRHandFeed() }
             if cameraAccessDenied || ar.cameraDenied {
                 // The user may have just allowed the camera in Settings.
                 if AVCaptureDevice.authorizationStatus(for: .video) == .authorized { startCameraWhenAuthorized() }
@@ -467,7 +483,7 @@ final class AppModel {
             ar.pause()
             hands.reset()
             setPrimaryViewGyroscopic(true)
-        } else if !wantSuspended && arSuspended {
+        } else if !wantSuspended && arSuspended && !cameraHandoffPending {
             arSuspended = false
             motionHead.stop()                    // ARKit owns the head pose again (it fuses the gyro itself)
             setPrimaryViewGyroscopic(false)
@@ -509,8 +525,11 @@ final class AppModel {
 
     /// Instant click at the current gaze target (volume buttons in VR).
     private func clickAtGaze() {
-        haptics.play(.tap)
-        audio.playUI(.glassClick, at: lastPanelHit?.point ?? lastWindowHit?.point ?? currentViewer.position)
+        // One press may reach both the capture interaction and the volume observer: click once.
+        let now = CACurrentMediaTime()
+        guard now - lastGazeClick > 0.25 else { return }
+        lastGazeClick = now
+        haptics.softClick()
         if let ph = lastPanelHit, let button = ph.button {
             handlePanelButton(panel: ph.panel.id, button: button.id)
         } else if let wh = lastWindowHit, let w = windows.window(wh.windowID) {
@@ -544,6 +563,11 @@ final class AppModel {
         // Camera watchdog: ARKit should be streaming but no frame arrived → run it again.
         if !arSuspended, !glassesActive, !showQRScanner,
            ar.restartIfStalled(now: ProcessInfo.processInfo.systemUptime) {
+            setPrimaryViewGyroscopic(false)
+        }
+        // Live passthrough guard: whenever ARKit owns the head pose the phone view is the camera feed itself
+        // (AR camera mode + `.cameraFeed()` background) — never a black non-AR backdrop.
+        if !arSuspended, !glassesActive, let view = arView, view.cameraMode != .ar {
             setPrimaryViewGyroscopic(false)
         }
         // ARKit running → its camera pose is the head (no CoreMotion on top). ARKit off → the newest CoreMotion
@@ -582,16 +606,32 @@ final class AppModel {
         let dwell = updateDwell(dt: dt, now: now, panelHit: panelWins ? panelHit : nil, windowHit: windowHit)
 
         // 3D air cursor: a ring in space along the hand ray (on the window / panel it points at, else 1 m
-        // out), tightening into a glowing ring while pinching.
+        // out), tightening into a glowing ring while pinching. In the VR headset it is a second ring next to
+        // the head-gaze reticle, drawn into both eyes.
         let showHandCursor = !vrActive && !glassesActive && hands.handVisible && hands.cursor != nil
         handPinchVisual += ((hands.isPinching || hands.isTwoHand ? 1 : 0) - handPinchVisual) * smoothingFactor(rate: 18, dt: dt)
-        updatePinchHold(ray: ray, viewer: viewer)
+        if hands.handVisible { haptics.prepareClick() }
+        vrHandRayNow = nil
+        var vrHandPoint: SIMD3<Float>?
+        if vrActive, hands.handVisible, let c = hands.cursor, let handRay = vrHandRay(c) {
+            vrHandRayNow = handRay
+            let windowDistance = windows.nearestHit(handRay)
+            if let ph = panels.hit(handRay), ph.distance <= (windowDistance?.distance ?? .greatestFiniteMagnitude) {
+                vrHandPoint = ph.point
+            } else if let wh = windowDistance {
+                vrHandPoint = wh.point
+            } else {
+                vrHandPoint = handRay.point(at: 1.2)
+            }
+        }
+        updatePinchHold(ray: vrHandRayNow ?? ray, viewer: viewer)
 
         windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: ray, lighting: lighting,
                      panels: panels.all, environment: envState, dwell: dwell,
                      reticleScale: vrActive ? 1.5 : 1, reticleOverride: panelWins ? panelHit?.point : nil,
                      reticleFallbackDistance: vrActive ? 1.6 : (showHandCursor ? 1.0 : nil),
-                     reticlePinch: showHandCursor ? handPinchVisual : 0, reticleHandCursor: showHandCursor)
+                     reticlePinch: showHandCursor ? handPinchVisual : 0, reticleHandCursor: showHandCursor,
+                     handCursorPoint: vrHandPoint, handCursorPinch: handPinchVisual)
         if vrActive { vr.setViewer(viewer) }
     }
 
@@ -602,9 +642,7 @@ final class AppModel {
               windows.isOnContent(.hand),
               ProcessInfo.processInfo.systemUptime - hands.pinchStartTime >= Self.pinchHoldToGrab else { return }
         handPinchPromoted = true
-        if windows.promoteToDrag(source: .hand, ray: ray, viewer: viewer) {
-            audio.playUI(.glassClick, at: viewer.position + viewer.forward * 0.6)
-        }
+        windows.promoteToDrag(source: .hand, ray: ray, viewer: viewer)
     }
 
     // MARK: Panels, dwell click, VR
@@ -703,8 +741,7 @@ final class AppModel {
         if dwellElapsed >= needed {
             dwellElapsed = 0
             dwellCooldownUntil = now + 0.9
-            haptics.play(.tap)
-            audio.playUI(.glassClick, at: panelHit?.point ?? windowHit?.point ?? currentViewer.position)
+            haptics.softClick()
             if let ph = panelHit, let button = ph.button {
                 handlePanelButton(panel: ph.panel.id, button: button.id)
             } else if vrActive, let wh = windowHit, case .bar(let control?) = wh.region {
@@ -765,13 +802,14 @@ final class AppModel {
         view.environment.sceneUnderstanding.options = want ? [.occlusion, .receivesLighting] : [.receivesLighting]
     }
 
-    /// Phone-in-headset mode. The camera and LiDAR are switched off (gyroscope head tracking, a 360° world as
-    /// the backdrop), the phone's own AR view stops drawing the scene, and both eyes get an "Exit VR" button;
-    /// a two-finger tap, the dock's Exit item or the control center's power button also leave.
+    /// Phone-in-headset mode. ARKit (camera tracking + LiDAR) is switched off and the head pose comes from the
+    /// gyroscope (`MotionHeadTracker`); a 360° world is the backdrop, the phone's own AR view stops drawing the
+    /// scene, and both eyes get an "Exit VR" button. A small 15 fps back-camera feed keeps air-hand tracking
+    /// alive inside the headset (pinch to click, hand ring + gaze reticle in both eyes). A two-finger tap, the
+    /// dock's Exit item or the control center's power button leave.
     func enterVR() {
         guard !vrActive, !glassesActive else { return }
-        preVRHandsEnabled = hands.isEnabled
-        hands.isEnabled = false
+        hands.reset()
         orientationMask = .landscapeRight
         VRModeController.requestOrientation(landscape: true)
 
@@ -793,8 +831,10 @@ final class AppModel {
         windows.arrangeInArc(viewer: currentViewer)
         cameraControl.install(on: controller.view)
         volumeButtons.start(in: controller.view)
+        // ARKit has just been paused; the hand camera starts once it has let go of the camera.
+        startVRHandFeed()
         haptics.play(.windowOpen)
-        announce("VR — look down for the dock · two-finger tap or Exit VR to leave")
+        announce("VR — pinch in the air, stare 1.2 s or press a volume button to click · two-finger tap to leave")
     }
 
     func exitVR() {
@@ -806,16 +846,76 @@ final class AppModel {
         primaryBinding.root.isEnabled = true
         orientationMask = .portrait
         VRModeController.requestOrientation(landscape: false)
-        hands.isEnabled = preVRHandsEnabled
+        hands.reset()
         UIApplication.shared.isIdleTimerDisabled = glassesActive
         panels.hideCalibration()
         panels.controlCenterPinned = false
         dwellTarget = nil
 
-        // Always back to the live camera: immersion 0 %, no 360° world left on screen, ARKit re-run.
-        restoreLivePassthrough()
+        // Always back to the live camera: immersion 0 % at once, then ARKit re-run — but only after the VR
+        // hand camera has released the camera, so the two capture clients never race (no stalled backdrop).
+        environments.resetToPassthrough()
+        cameraHandoffPending = true
+        handFeed.stop { [weak self] in
+            guard let self else { return }
+            self.cameraHandoffPending = false
+            guard !self.vrActive else { return }
+            self.restoreLivePassthrough()
+        }
         haptics.play(.snap)
         announce("VR mode off — live camera")
+    }
+
+    // MARK: VR air hands (ARKit paused)
+
+    private func startVRHandFeed() {
+        guard vrActive else { return }
+        handFeed.start(after: 0.35) { [weak self] frame in
+            Task { @MainActor in self?.handleVRCameraFrame(frame) }
+        }
+    }
+
+    /// One 15 fps back-camera frame inside the headset → Vision hand pose (off the main thread).
+    private func handleVRCameraFrame(_ frame: HandCameraFeed.Frame) {
+        guard vrActive else { return }
+        vrCameraFOV = frame.horizontalFOV
+        hands.submit(pixelBuffer: frame.buffer, timestamp: frame.timestamp, orientation: interfaceOrientation,
+                     viewport: Self.vrHandViewport)
+    }
+
+    /// World ray from the head through the air hand seen by the back camera (VR headset, landscape-right).
+    ///
+    /// Hand points arrive in the upright 640×480 sensor image (x right, y down). In landscape-right that image
+    /// is upright on screen: image right = render-camera +X, image up = render-camera +Y, and the back camera
+    /// looks along the camera's −Z. With the camera's horizontal field of view h (vertical from the 4:3 aspect):
+    ///     local = ((2x − 1)·tan(h/2), (1 − 2y)·tan(h/2)·¾, −1),   world = R_head · local
+    /// where R_head is the gyro head pose (`MotionHeadTracker`, already in render-camera axes). Checks:
+    ///  • hand in the image centre → local (0, 0, −1) → straight ahead along the head's forward;
+    ///  • hand at the top edge (y = 0) → +Y → above the gaze point, toward the screen's up;
+    ///  • hand at the right edge (x = 1) → +X → to the right of the gaze point.
+    private func vrHandRay(_ point: CGPoint) -> Ray? {
+        guard vrActive, interfaceOrientation == .landscapeRight else { return nil }
+        let viewport = Self.vrHandViewport
+        let x = Float(point.x / viewport.width), y = Float(point.y / viewport.height)
+        let tanH = tanf(vrCameraFOV.clamped(to: 30...120) * .pi / 360)
+        let tanV = tanH * Float(viewport.height / viewport.width)
+        let local = SIMD3<Float>((2 * x - 1) * tanH, (1 - 2 * y) * tanV, -1)
+        let pose = currentViewer.transform
+        let rotation = simd_normalize(simd_quatf(pose))
+        return Ray(origin: pose.translation, direction: rotation.act(local))
+    }
+
+    /// The Camera Control sliders publish through their own (input-less) capture session. If ARKit loses the
+    /// camera within a few seconds of that session starting, that session is the cause: stop it for good and
+    /// give the camera straight back to ARKit (the sliders are a convenience; the live room is not).
+    private func cameraInterrupted() {
+        guard cameraControlsStartTime > 0, !cameraControlsRevoked,
+              CACurrentMediaTime() - cameraControlsStartTime < 8 else { return }
+        cameraControlsRevoked = true
+        cameraControl.stopControls()
+        guard !arSuspended, !glassesActive, !vrActive, !showQRScanner else { return }
+        ar.start(restoringSavedMap: false)
+        setPrimaryViewGyroscopic(false)
     }
 
     /// Ray used for hover focus. Priority: glasses cursor → hand → eye gaze → device centre (VR head gaze).
@@ -849,26 +949,41 @@ final class AppModel {
 
     // MARK: Pointer input (touch + air pinch) — 3D raycast → window / panel / page
 
+    /// Ray for a pointer event: air-hand points in the VR headset come from the hand camera (no AR view to
+    /// raycast through); everything else is a point on the phone's AR view.
+    private func pointerRay(_ point: CGPoint, source: PointerSource) -> Ray? {
+        if source == .hand, vrActive { return vrHandRay(point) }
+        return ray(through: point)
+    }
+
     /// Touch (`.touch`) and air pinch (`.hand`) run as independent pointer streams, so both work at once.
     func pointerBegan(screenPoint: CGPoint, source: PointerSource = .touch) {
-        guard let r = ray(through: screenPoint) else { return }
+        guard let r = pointerRay(screenPoint, source: source) else { return }
+        pointerBegan(ray: r, source: source)
+    }
+
+    /// Ray-based core shared by touch, air pinch (AR and VR) and the trackpad: a panel button under the ray
+    /// fires at once; otherwise the window manager takes it. Exactly one soft haptic click per press.
+    func pointerBegan(ray r: Ray, source: PointerSource) {
         if panelInteractionEnabled, let ph = panels.hit(r), let button = ph.button,
            ph.distance <= (windows.nearestHit(r)?.distance ?? .greatestFiniteMagnitude) {
-            haptics.play(.tap)
-            audio.playUI(.glassClick, at: ph.point)
+            haptics.softClick()
             handlePanelButton(panel: ph.panel.id, button: button.id)
             return
         }
-        windows.pointerBegan(ray: r, viewer: currentViewer, source: source)
+        let hitWindow = windows.pointerBegan(ray: r, viewer: currentViewer, source: source)
+        // An air pinch always clicks, even in empty space (the window manager clicks when it hits a window).
+        if !hitWindow, source == .hand { haptics.softClick() }
     }
 
     func pointerMoved(screenPoint: CGPoint, source: PointerSource = .touch) {
-        guard let r = ray(through: screenPoint) else { return }
+        guard let r = pointerRay(screenPoint, source: source) else { return }
         windows.pointerMoved(ray: r, viewer: currentViewer, source: source)
     }
 
     func pointerEnded(screenPoint: CGPoint, cancelled: Bool, source: PointerSource = .touch) {
-        windows.pointerEnded(ray: ray(through: screenPoint), viewer: currentViewer, cancelled: cancelled, source: source)
+        windows.pointerEnded(ray: pointerRay(screenPoint, source: source), viewer: currentViewer,
+                             cancelled: cancelled, source: source)
         scheduleLayoutSave()
     }
 
@@ -1082,7 +1197,6 @@ final class AppModel {
     func toggleHome() {
         panels.home.toggle(viewer: currentViewer)
         haptics.play(.snap)
-        audio.playUI(.glassClick, at: currentViewer.position + currentViewer.horizontalForward * 1.2)
     }
 
     /// Home View: tabs, paging, close, and the icons themselves (apps, worlds, PC mirror).
@@ -1118,7 +1232,6 @@ final class AppModel {
     func toggleControlCenter() {
         panels.controlCenterPinned.toggle()
         haptics.play(.snap)
-        audio.playUI(.glassClick, at: currentViewer.position + currentViewer.forward * 0.6)
     }
 
     /// Opens an app as an embedded 3D web window inside the current scene (never leaves SpatialOS).
@@ -1272,7 +1385,8 @@ final class AppModel {
     private func exitGlassesMode() {
         glassesActive = false
         windows.bindings = vrActive ? (vr.controller?.bindings ?? [primaryBinding]) : [primaryBinding]
-        hands.isEnabled = !vrActive
+        hands.isEnabled = true
+        hands.reset()
         trackpadTarget = nil
         if let b = savedBrightness { UIScreen.main.brightness = b }
         savedBrightness = nil
