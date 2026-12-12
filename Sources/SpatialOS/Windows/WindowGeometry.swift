@@ -1,3 +1,4 @@
+import CoreGraphics
 import RealityKit
 import simd
 
@@ -25,6 +26,7 @@ enum WindowGeometry: Equatable, Sendable {
 
     // MARK: Mesh
 
+    @MainActor
     func makeMesh() throws -> MeshResource {
         let columns: Int
         switch self {

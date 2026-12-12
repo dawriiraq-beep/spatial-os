@@ -48,10 +48,10 @@ struct TranslationHost: View {
             .frame(width: 1, height: 1)
             .allowsHitTesting(false)
             .translationTask(broker.configuration) { session in
-                let text = await broker.pendingText
+                let text = broker.pendingText
                 guard !text.isEmpty else { return }
                 let result = try? await session.translate(text).targetText
-                await broker.finish(result)
+                broker.finish(result)
             }
     }
 }

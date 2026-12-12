@@ -1,4 +1,5 @@
 @preconcurrency import AVFoundation
+import AVKit
 import UIKit
 
 /// iPhone 16 Pro Max Camera Control + volume buttons.
@@ -24,6 +25,7 @@ final class CameraControlBridge: NSObject, AVCaptureSessionControlsDelegate {
     private let sessionQueue = DispatchQueue(label: "com.spatialos.cameracontrol")
 
     /// Routes physical-button events (Camera Control press, volume up / down) to this app for `view`.
+    @available(iOS 18.0, *)
     func install(on view: UIView) {
         let interaction = AVCaptureEventInteraction(
             primaryAction: { @Sendable [weak self] event in

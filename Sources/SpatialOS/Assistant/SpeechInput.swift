@@ -45,8 +45,9 @@ final class SpeechInput {
 
         let session = AVAudioSession.sharedInstance()
         do {
-            try session.setCategory(.playAndRecord, mode: .default,
-                                    options: [.defaultToSpeaker, .allowBluetooth, .mixWithOthers])
+            var options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .mixWithOthers]
+            if #available(iOS 26.0, *) { options.insert(.allowBluetoothHFP) } else { options.insert(.allowBluetooth) }
+            try session.setCategory(.playAndRecord, mode: .default, options: options)
             try session.setActive(true)
         } catch {
             onError?("Audio session error: \(error.localizedDescription)")
