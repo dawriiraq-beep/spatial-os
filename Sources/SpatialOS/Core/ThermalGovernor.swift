@@ -35,12 +35,15 @@ final class ThermalGovernor {
 
     /// Display-link frame-rate ceiling.
     var maxFramesPerSecond: Int { [120, 90, 60, 30][level.rawValue] }
-    /// Capture rate of the focused web window (its own 30 Hz clock, independent of the 120 Hz render loop).
+    /// Capture rate of the one active (focused) web window — its own 30 Hz clock, independent of the
+    /// 120 Hz render / touch loop.
     var focusedWebFPS: Double { [30, 30, 20, 12][level.rawValue] }
-    /// Capture rate of windows nobody is looking at.
-    var backgroundWebFPS: Double { [6, 4, 2, 1][level.rawValue] }
-    /// Render-resolution multiplier (relative to the viewport) for inactive web windows.
-    var inactiveResolutionScale: Double { [1.0, 0.75, 0.5, 0.35][level.rawValue] }
+    /// Capture rate of every other (background) web window.
+    var backgroundWebFPS: Double { [4, 3, 2, 1][level.rawValue] }
+    /// Capture-size multiplier of the active window's texture (≤ 1280×720).
+    var activeResolutionScale: Double { [1.0, 1.0, 0.85, 0.7][level.rawValue] }
+    /// Capture-size multiplier for background windows: 0.75 of the ≤ 1280×720 texture = ≤ 960×540.
+    var inactiveResolutionScale: Double { [0.75, 0.75, 0.6, 0.45][level.rawValue] }
     var particlesEnabled: Bool { level < .serious }
     var title: String {
         switch level {

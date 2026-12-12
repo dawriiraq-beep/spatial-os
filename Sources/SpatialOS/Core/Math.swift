@@ -51,6 +51,16 @@ func yawFacing(_ toward: SIMD3<Float>) -> simd_quatf {
     return simd_quatf(angle: angle, axis: SIMD3<Float>(0, 1, 0))
 }
 
+/// Strips pitch and roll from `q`, keeping only its heading (rotation about world +Y). The heading is read
+/// from the rotated +Z axis, or from the rotated +X axis when +Z points (almost) straight up or down.
+func yawOnly(_ q: simd_quatf) -> simd_quatf {
+    let z = q.act(SIMD3<Float>(0, 0, 1))
+    if z.x * z.x + z.z * z.z > 1e-4 { return yawFacing(z) }
+    let x = q.act(SIMD3<Float>(1, 0, 0))
+    // +X is −90° of yaw away from +Z: heading of +Z = heading of +X rotated by +90° about Y.
+    return yawFacing(SIMD3<Float>(-x.z, 0, x.x))
+}
+
 /// Box that lets non-Sendable CoreFoundation / ARKit references cross isolation boundaries
 /// where the surrounding code guarantees exclusive access.
 struct UncheckedBox<T>: @unchecked Sendable {

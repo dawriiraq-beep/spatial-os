@@ -11,17 +11,8 @@ struct HUDView: View {
 
     var body: some View {
         @Bindable var model = model
+        // The air-hand cursor is a 3D ring in the scene (see `ReticleEntity`), not a 2D overlay.
         ZStack {
-            if let c = model.handCursor {
-                Circle()
-                    .strokeBorder(.white.opacity(0.9), lineWidth: model.hands.isPinching ? 6 : 2)
-                    .background(Circle().fill(model.hands.isPinching ? Color.cyan.opacity(0.6) : Color.white.opacity(0.12)))
-                    .frame(width: model.hands.isPinching ? 26 : 38, height: model.hands.isPinching ? 26 : 38)
-                    .position(c)
-                    .allowsHitTesting(false)
-                    .animation(.smooth(duration: 0.12), value: model.hands.isPinching)
-            }
-
             HStack {
                 DepthBarView()
                     .padding(.leading, 10)
@@ -79,7 +70,7 @@ private struct StatusDot: View {
             }
         }()
         Button {
-            model.announce("\(model.ar.trackingText) · \(model.ar.lidarActive ? "LiDAR" : "no LiDAR") · \(model.ar.mappingText) · \(ThermalGovernor.shared.title) · \(model.framesPerSecond) fps")
+            model.announce("\(model.ar.trackingText) · camera \(model.ar.videoFormatText) · \(model.ar.lidarActive ? "LiDAR" : "no LiDAR") · \(model.ar.mappingText) · \(ThermalGovernor.shared.title) · \(model.framesPerSecond) fps")
         } label: {
             Circle()
                 .fill(color)
@@ -186,14 +177,14 @@ private struct GlassDock: View {
             .contextMenu {
                 Button("Type a question", systemImage: "text.bubble") { model.presentAssistantKeyboard() }
             }
-            DockGlyphButton(symbol: "keyboard", label: "Keyboard", selected: model.textInput.isVisible) {
-                model.toggleKeyboard()
+            DockGlyphButton(symbol: "rectangle.3.group", label: "Tidy windows", selected: false) {
+                model.tidyWindows()
             }
             Menu {
+                Button("Keyboard", systemImage: "keyboard") { model.toggleKeyboard() }
                 Button("PC Mirror", systemImage: "display") { model.beginPCMirror() }
                 Button("Address / Search", systemImage: "link") { model.presentAddressKeyboard() }
                 Button("Ask AI (type)", systemImage: "text.bubble") { model.presentAssistantKeyboard() }
-                Button("Arrange windows", systemImage: "rectangle.3.group") { model.arrange() }
                 Button("Save room", systemImage: "square.and.arrow.down") { model.saveRoom() }
                 Divider()
                 Button("Settings", systemImage: "gearshape") { model.showSettings = true }

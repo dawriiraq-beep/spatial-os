@@ -171,7 +171,9 @@ void glassSurface(realitykit::surface_parameters params)
 }
 
 // ---------------------------------------------------------------------------
-// Gaze reticle: soft ring that breathes, driven by custom_parameter().x (0…1 pinch).
+// Gaze reticle: soft ring that breathes.
+// custom_parameter(): x = pinch 0…1, y = dwell-click progress 0…1,
+//                     z = 1 → 3D air-hand cursor (halo ring that tightens into a glowing ring on pinch).
 // ---------------------------------------------------------------------------
 [[visible]]
 void reticleSurface(realitykit::surface_parameters params)
@@ -180,24 +182,34 @@ void reticleSurface(realitykit::surface_parameters params)
     float4 rp = params.uniforms().custom_parameter();
     float pinch = clamp(rp.x, 0.0, 1.0);
     float dwell = clamp(rp.y, 0.0, 1.0);
+    float hand = clamp(rp.z, 0.0, 1.0);
     float time = params.uniforms().time();
     float2 uv = params.geometry().uv0();
     float2 c = uv - 0.5;
     float r = length(c) * 2.0;                              // 0 centre … 1 edge
     float breathe = 0.5 + 0.5 * sin(time * 3.0);
-    float ringR = mix(0.78, 0.46, pinch) + 0.03 * breathe * (1.0 - pinch);
-    float ring = smoothstep(0.10, 0.0, abs(r - ringR));
-    float dotMask = smoothstep(0.16, 0.10, r) * (0.5 + 0.5 * pinch);
+    // Hand cursor: wider open ring (0.62) that snaps to a tight ring (0.38) when the fingers pinch.
+    float openR = mix(0.78, 0.62, hand);
+    float closedR = mix(0.46, 0.38, hand);
+    float ringR = mix(openR, closedR, pinch) + 0.03 * breathe * (1.0 - pinch);
+    float ringWidth = mix(0.10, mix(0.07, 0.12, pinch), hand);
+    float ring = smoothstep(ringWidth, 0.0, abs(r - ringR));
+    float dotMask = smoothstep(0.16, 0.10, r) * (0.5 + 0.5 * pinch) * (1.0 - 0.7 * hand);
+    // Soft halo around the hand ring: faint while hovering, a bright bloom while pinching.
+    float halo = hand * exp(-abs(r - ringR) * mix(14.0, 7.0, pinch)) * mix(0.22, 0.85, pinch)
+               * (1.0 - smoothstep(0.85, 1.0, r));
     // Dwell-click progress: clockwise arc from 12 o'clock on the outer ring.
     float t = atan2(c.x, c.y) / 6.2831853;
     if (t < 0.0) { t += 1.0; }
     float arcMask = (dwell > 0.001 && t <= dwell) ? 1.0 : 0.0;
-    float arcTrack = smoothstep(0.05, 0.0, abs(r - 0.9)) * 0.25;
+    float arcTrack = smoothstep(0.05, 0.0, abs(r - 0.9)) * 0.25 * (1.0 - hand);
     float arc = smoothstep(0.07, 0.0, abs(r - 0.9)) * arcMask;
-    float a = clamp(ring + dotMask + arcTrack + arc, 0.0, 1.0) * (1.0 - smoothstep(0.97, 1.0, r));
-    float3 color = mix(float3(1.0), float3(0.55, 0.85, 1.0), max(pinch, arc));
+    float a = clamp(ring + dotMask + arcTrack + arc + halo, 0.0, 1.0) * (1.0 - smoothstep(0.97, 1.0, r));
+    float3 glowColor = mix(float3(0.55, 0.85, 1.0), float3(0.45, 0.95, 1.0), hand);
+    float3 color = mix(float3(1.0), glowColor, max(pinch, arc));
+    float brightness = 1.4 + hand * pinch * 1.2;
     surface.set_base_color(half3(0.0));
-    surface.set_emissive_color(half3(color * 1.4));
+    surface.set_emissive_color(half3(color * brightness));
     surface.set_opacity(half(a));
     surface.set_roughness(half(1.0));
     surface.set_metallic(half(0.0));

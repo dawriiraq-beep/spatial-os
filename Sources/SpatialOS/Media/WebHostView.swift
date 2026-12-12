@@ -85,6 +85,10 @@ final class WebHostContainer: UIView {
 
 /// Independent 30 Hz clock for web capture. It is decoupled from the 120 Hz render / touch display link:
 /// the touch loop never waits for a web frame, and web capture never runs inside a render tick.
+///
+/// Focus-based schedule: only the active window is captured at 30 fps (≤ 1280×720). All other windows run
+/// at 4 fps (≤ 960×540), and at most one background capture starts per tick (round-robin), so ten open
+/// pages cost about as much as one.
 @MainActor
 final class WebFramePump: NSObject {
     static let shared = WebFramePump()
@@ -92,6 +96,7 @@ final class WebFramePump: NSObject {
     private var link: CADisplayLink?
     private let clients = NSHashTable<WebWindowContent>.weakObjects()
     private var ticks = 0
+    private var backgroundCursor = 0
 
     func register(_ content: WebWindowContent) {
         clients.add(content)
@@ -122,6 +127,23 @@ final class WebFramePump: NSObject {
         ticks += 1
         if ticks % 15 == 1 { WebHostContainer.shared.ensureInstalled() }
         let now = link.timestamp
-        for content in clients.allObjects { content.pump(now: now) }
+        let all = clients.allObjects
+        guard !all.isEmpty else { return }
+        // Active window first (it never waits), then the background windows starting after the last one
+        // that got the shared slot.
+        var backgroundSlot = true
+        for content in all where content.isActiveWindow {
+            content.pump(now: now, mayCaptureBackground: false)
+        }
+        let background = all.filter { !$0.isActiveWindow }
+        guard !background.isEmpty else { return }
+        let start = backgroundCursor % background.count
+        for offset in 0..<background.count {
+            let index = (start + offset) % background.count
+            if background[index].pump(now: now, mayCaptureBackground: backgroundSlot), backgroundSlot {
+                backgroundSlot = false
+                backgroundCursor = index + 1
+            }
+        }
     }
 }

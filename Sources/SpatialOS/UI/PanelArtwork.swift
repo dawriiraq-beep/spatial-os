@@ -18,7 +18,7 @@ struct ControlCenterState: Equatable {
 enum ControlCenterLayout {
     static let canvas = CGSize(width: 780, height: 500)
     static let items: [(id: String, symbol: String, label: String)] = [
-        ("home", "square.grid.3x3.fill", "Arrange"),
+        ("home", "rectangle.3.group.fill", "Tidy"),
         ("apps", "circle.grid.3x3.fill", "Apps"),
         ("environment", "globe.europe.africa.fill", "World"),
         ("assistant", "mic.fill", "Assistant"),

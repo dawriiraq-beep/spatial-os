@@ -90,8 +90,26 @@ final class ImmersiveEnvironmentManager {
         }
     }
 
+    /// The user asked for a fully virtual world (dial at 100 %, or a world switch that will land at 100 %).
+    /// Only this — never the smoothed fade value — may switch the camera off.
+    var wantsFullImmersion: Bool {
+        if pending != nil { return resumeTarget >= 0.999 }
+        return current != nil && immersionTarget >= 0.999
+    }
+
+    /// Back to the live camera at once: no world, 0 % target and 0 % rendered (no fade left on screen).
+    func resetToPassthrough() {
+        pending = nil
+        current = nil
+        immersionTarget = 0
+        immersion = 0
+    }
+
     func setImmersion(_ value: Float) {
-        immersionTarget = value.clamped(to: 0...1)
+        var v = value.clamped(to: 0...1)
+        // Detents at both ends so 0 % (live camera) and 100 % (full world) are always reachable exactly.
+        if v > 0.985 { v = 1 } else if v < 0.01 { v = 0 }
+        immersionTarget = v
         if current == nil && immersionTarget > 0 { current = .imax }
     }
 

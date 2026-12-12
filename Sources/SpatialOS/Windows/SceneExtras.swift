@@ -21,6 +21,8 @@ final class SpatialPanel {
     var cornerRadius: Float = 0
     var position = SIMD3<Float>.zero
     var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+    /// Uniform scale (hover lift of Home View icons); hit testing accounts for it.
+    var scale: Float = 1
     /// 0…1 fade; panels below 0.3 are not interactive.
     var opacity: Float = 0
     var hoverGlow: Float = 0
@@ -49,8 +51,10 @@ final class SpatialPanel {
     func hit(_ ray: Ray) -> (distance: Float, u: Float, v: Float)? {
         guard opacity > 0.3 else { return nil }
         let inv = simd_inverse(orientation)
-        let o = inv.act(ray.origin - position)
-        let d = inv.act(ray.direction)
+        let s = max(scale, 0.01)
+        // Scaling origin and direction alike keeps t in world units.
+        let o = inv.act(ray.origin - position) / s
+        let d = inv.act(ray.direction) / s
         guard let h = geometry.intersect(origin: o, direction: d) else { return nil }
         return (h.t, h.u, h.v)
     }
@@ -70,9 +74,10 @@ final class PanelVisual {
     private var appliedParams = SIMD4<Float>(repeating: -999)
 
     init(panel: SpatialPanel, sortGroup: ModelSortGroup) throws {
-        // The first artwork may not exist yet; a 1×1 live texture stands in until it does.
-        let placeholder = try LiveTexture(width: 16, height: 16)
-        material = try GlassMaterial.makePanel(texture: placeholder.resource, aspect: panel.aspect,
+        // The first artwork may not exist yet; a shared cached texture stands in (the panel stays hidden until
+        // its artwork arrives, so it is never seen). No per-panel DrawableQueue.
+        let placeholder = try GlassMaterial.whiteTexture()
+        material = try GlassMaterial.makePanel(texture: placeholder, aspect: panel.aspect,
                                                cornerRadius: panel.cornerRadius)
         surface.model = ModelComponent(
             mesh: try panel.geometry.makeMesh(),
@@ -86,7 +91,8 @@ final class PanelVisual {
         let visible = panel.opacity > 0.01 && panel.resource != nil
         root.isEnabled = visible
         guard visible else { return }
-        root.transform = Transform(scale: .one, rotation: panel.orientation, translation: panel.position)
+        root.transform = Transform(scale: SIMD3<Float>(repeating: panel.scale), rotation: panel.orientation,
+                                   translation: panel.position)
         if panel.revision != appliedRevision, let resource = panel.resource {
             appliedRevision = panel.revision
             material.custom.texture = .init(resource)
@@ -94,12 +100,14 @@ final class PanelVisual {
         }
         let params = GlassMaterial.panelParameters(glow: panel.hoverGlow, opacity: panel.opacity, aspect: panel.aspect,
                                                    cornerRadius: panel.cornerRadius)
+        // Materials are only re-assigned when something changed (a RealityKit material swap every frame for
+        // every panel in every eye was a measurable main-thread cost).
         if abs(params.x - appliedParams.x) > 0.004 || abs(params.y - appliedParams.y) > 0.004
             || params.z != appliedParams.z || params.w != appliedParams.w {
             appliedParams = params
             material.custom.value = params
+            surface.model?.materials = [material]
         }
-        surface.model?.materials = [material]
     }
 }
 

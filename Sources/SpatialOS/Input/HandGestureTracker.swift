@@ -24,8 +24,8 @@ struct HandFrame: Sendable {
     var timestamp: TimeInterval
 }
 
-/// Runs Vision hand-pose detection on a private serial queue. Confined to that queue, hence
-/// `@unchecked Sendable`; only `HandFrame` values leave it.
+/// Runs Vision hand-pose detection on a private serial queue (its own thread, never the main thread).
+/// Confined to that queue, hence `@unchecked Sendable`; only `HandFrame` values leave it.
 final class HandVisionWorker: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.spatialos.hands.vision", qos: .userInitiated)
     private let request: VNDetectHumanHandPoseRequest
@@ -36,19 +36,35 @@ final class HandVisionWorker: @unchecked Sendable {
         request = r
     }
 
-    func process(buffer: UncheckedBox<CVPixelBuffer>, displayTransform: CGAffineTransform, viewport: CGSize,
-                 timestamp: TimeInterval, completion: @escaping @Sendable (HandFrame?) -> Void) {
+    /// - Parameter uprightPortrait: the phone is held in portrait. The landscape camera buffer is then handed
+    ///   to Vision as `.right` (EXIF 6: sensor row 0 = visual right, column 0 = visual top) so hands are
+    ///   upright for the pose model, and every result point is mapped back to sensor coordinates before
+    ///   `ARFrame.displayTransform` (which expects sensor-space, top-left-origin normalized points).
+    func process(buffer: UncheckedBox<CVPixelBuffer>, uprightPortrait: Bool, displayTransform: CGAffineTransform,
+                 viewport: CGSize, timestamp: TimeInterval, completion: @escaping @Sendable (HandFrame?) -> Void) {
         queue.async { [self] in
             let request = self.request
             let pixelBuffer = buffer.value
-            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .up, options: [:])
+            let orientation: CGImagePropertyOrientation = uprightPortrait ? .right : .up
+            let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: orientation, options: [:])
             guard (try? handler.perform([request])) != nil, let results = request.results, !results.isEmpty else {
                 completion(HandFrame(hands: [], displayTransform: displayTransform, viewport: viewport, timestamp: timestamp))
                 return
             }
-            let w = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
-            let h = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
-            func pixels(_ a: CGPoint, _ b: CGPoint) -> CGFloat { hypot((a.x - b.x) * w, (a.y - b.y) * h) }
+            let sensorW = CGFloat(CVPixelBufferGetWidth(pixelBuffer))
+            let sensorH = CGFloat(CVPixelBufferGetHeight(pixelBuffer))
+            // Vision point (lower-left origin, in the oriented image) → sensor point (top-left origin).
+            //  .up:    sensor = (vx, 1 − vy)
+            //  .right: upright (top-left) = (1 − sy, sx)  ⇒  sensor = (1 − vy, 1 − vx)
+            func sensor(_ p: CGPoint) -> CGPoint {
+                uprightPortrait ? CGPoint(x: 1 - p.y, y: 1 - p.x) : CGPoint(x: p.x, y: 1 - p.y)
+            }
+            // Distances in real pixels (sensor space), normalized by the long edge as before.
+            let longEdge = max(sensorW, sensorH)
+            func pixels(_ a: CGPoint, _ b: CGPoint) -> CGFloat {
+                let sa = sensor(a), sb = sensor(b)
+                return hypot((sa.x - sb.x) * sensorW, (sa.y - sb.y) * sensorH)
+            }
 
             var hands: [HandSnapshot] = []
             for observation in results {
@@ -60,7 +76,7 @@ final class HandVisionWorker: @unchecked Sendable {
                 guard confidence > 0.3 else { continue }
 
                 let palm = max(pixels(wrist.location, middleMCP.location), 1)
-                let pinchDistance = Float(pixels(thumb.location, index.location) / w)
+                let pinchDistance = Float(pixels(thumb.location, index.location) / longEdge)
 
                 var open = false
                 if pinchDistance > 0.10,
@@ -71,11 +87,10 @@ final class HandVisionWorker: @unchecked Sendable {
                     let tips = [index.location, middle.location, ring.location, little.location]
                     open = tips.allSatisfy { pixels($0, wrist.location) > palm * 1.55 }
                 }
-                let mid = CGPoint(x: (thumb.location.x + index.location.x) / 2,
-                                  y: 1 - (thumb.location.y + index.location.y) / 2)
+                let thumbS = sensor(thumb.location), indexS = sensor(index.location)
+                let mid = CGPoint(x: (thumbS.x + indexS.x) / 2, y: (thumbS.y + indexS.y) / 2)
                 hands.append(HandSnapshot(pinchPoint: mid, pinchDistance: pinchDistance, isOpenPalm: open,
-                                          wrist: CGPoint(x: wrist.location.x, y: 1 - wrist.location.y),
-                                          confidence: confidence))
+                                          wrist: sensor(wrist.location), confidence: confidence))
             }
             hands.sort { $0.wrist.x < $1.wrist.x }      // stable left/right identity
             completion(HandFrame(hands: hands, displayTransform: displayTransform, viewport: viewport, timestamp: timestamp))
@@ -83,11 +98,61 @@ final class HandVisionWorker: @unchecked Sendable {
     }
 }
 
-/// Air gestures from the back camera:
-///  • Pinch (thumb–index < 0.045)            → click at the cursor
-///  • Pinch + move                            → drag / resize a window
-///  • Open palm held 0.8 s                    → toggle the quick control center
-///  • Two-hand pinch, move hands apart / near → scale the window
+/// One-Euro filter (Casiez et al.): heavy smoothing while the hand is still (no jitter on the cursor), almost
+/// none while it moves fast (no lag on a drag).
+struct OneEuroFilter2D {
+    var minCutoff: Double = 1.4
+    var beta: Double = 0.012
+    var derivativeCutoff: Double = 1.0
+    private var value: CGPoint?
+    private var derivative = CGPoint.zero
+    private var lastTime: TimeInterval = 0
+
+    init(minCutoff: Double = 1.4, beta: Double = 0.012, derivativeCutoff: Double = 1.0) {
+        self.minCutoff = minCutoff
+        self.beta = beta
+        self.derivativeCutoff = derivativeCutoff
+    }
+
+    private static func alpha(cutoff: Double, dt: Double) -> Double {
+        let tau = 1 / (2 * Double.pi * cutoff)
+        return 1 / (1 + tau / dt)
+    }
+
+    mutating func reset() {
+        value = nil
+        derivative = .zero
+        lastTime = 0
+    }
+
+    mutating func filter(_ x: CGPoint, time: TimeInterval) -> CGPoint {
+        guard let previous = value else {
+            value = x
+            lastTime = time
+            return x
+        }
+        let dt: Double = max(time - lastTime, 1.0 / 240.0)
+        lastTime = time
+        let cdt = CGFloat(dt)
+        let rawDerivative = CGPoint(x: (x.x - previous.x) / cdt, y: (x.y - previous.y) / cdt)
+        let ad = CGFloat(Self.alpha(cutoff: derivativeCutoff, dt: dt))
+        derivative = CGPoint(x: derivative.x + (rawDerivative.x - derivative.x) * ad,
+                             y: derivative.y + (rawDerivative.y - derivative.y) * ad)
+        let speed = Double(hypot(derivative.x, derivative.y))
+        let a = CGFloat(Self.alpha(cutoff: minCutoff + beta * speed, dt: dt))
+        let next = CGPoint(x: previous.x + (x.x - previous.x) * a, y: previous.y + (x.y - previous.y) * a)
+        value = next
+        return next
+    }
+}
+
+/// Air gestures from the back camera (Vision hand pose at 30 Hz on its own queue):
+///  • Air tap — quick pinch (thumb–index < 0.045)  → click buttons / links at the cursor
+///  • Pinch + move                                 → drag a window by its bar, or scroll a page
+///  • Pinch held still 0.45 s on a page            → grab and move the window (see `AppModel`)
+///  • Open palm held 0.8 s                         → toggle the quick control center
+///  • Two-hand pinch, move hands apart / near      → scale the window
+/// While pinching, the cursor holds still inside a small dead zone so a tap never turns into a scroll.
 /// When no hand is visible the app falls back to gaze dwell (see `AppModel`).
 @MainActor
 @Observable
@@ -99,6 +164,10 @@ final class HandGestureTracker {
     private(set) var isPinching = false
     private(set) var isTwoHand = false
     private(set) var handVisible = false
+    /// Uptime when the current pinch engaged.
+    @ObservationIgnored private(set) var pinchStartTime: TimeInterval = 0
+    /// The pinching hand left the dead zone (a drag, not a tap / hold).
+    @ObservationIgnored private(set) var pinchDragEngaged = false
 
     @ObservationIgnored var onPinchBegan: (@MainActor (CGPoint) -> Void)?
     @ObservationIgnored var onPinchMoved: (@MainActor (CGPoint) -> Void)?
@@ -115,6 +184,8 @@ final class HandGestureTracker {
     @ObservationIgnored private var inFlight = false
     @ObservationIgnored private var lastSubmit: TimeInterval = 0
     @ObservationIgnored private var smoothed: CGPoint?
+    @ObservationIgnored private var filter = OneEuroFilter2D()
+    @ObservationIgnored private var pinchAnchor: CGPoint?
     @ObservationIgnored private var lostFrames = 0
     @ObservationIgnored private var engageFrames = 0
     @ObservationIgnored private var releaseFrames = 0
@@ -126,18 +197,22 @@ final class HandGestureTracker {
     static let engageDistance: Float = 0.045
     static let releaseDistance: Float = 0.07
     static let palmHold: TimeInterval = 0.8
-    /// 25 Hz keeps battery use moderate.
-    private let interval: TimeInterval = 1.0 / 25.0
+    /// Screen points the pinching hand may wander before a tap becomes a drag.
+    static let pinchDeadZone: CGFloat = 16
+    /// 30 Hz Vision pass on the back camera (60 fps), every other frame.
+    private let interval: TimeInterval = 1.0 / 30.0
 
     func submit(frame: ARFrame, viewportSize: CGSize) {
         guard isEnabled, !inFlight, viewportSize.width > 0 else { return }
         let now = frame.timestamp
-        guard now - lastSubmit >= interval else { return }
+        // Small tolerance so a 60 fps camera reliably yields every second frame (30 Hz).
+        guard now - lastSubmit >= interval * 0.9 else { return }
         lastSubmit = now
         inFlight = true
         let transform = frame.displayTransform(for: .portrait, viewportSize: viewportSize)
         let box = UncheckedBox(frame.capturedImage)
-        worker.process(buffer: box, displayTransform: transform, viewport: viewportSize, timestamp: now) { [weak self] result in
+        worker.process(buffer: box, uprightPortrait: true, displayTransform: transform, viewport: viewportSize,
+                       timestamp: now) { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }
                 self.inFlight = false
@@ -154,6 +229,9 @@ final class HandGestureTracker {
         handVisible = false
         cursor = nil
         smoothed = nil
+        filter.reset()
+        pinchAnchor = nil
+        pinchDragEngaged = false
         engageFrames = 0
         releaseFrames = 0
         palmStart = nil
@@ -220,15 +298,18 @@ final class HandGestureTracker {
         // ---- single-hand pinch / drag -----------------------------------------------------
         guard let hand = frame.hands.min(by: { $0.pinchDistance < $1.pinchDistance }) else { return }
         let raw = screenPoint(hand.pinchPoint, frame)
-        let point: CGPoint
-        if let previous = smoothed {
-            let speed = hypot(raw.x - previous.x, raw.y - previous.y) / max(frame.viewport.width, 1)
-            let alpha = min(1, 0.30 + speed * 9)
-            point = CGPoint(x: previous.x + (raw.x - previous.x) * alpha, y: previous.y + (raw.y - previous.y) * alpha)
-        } else {
-            point = raw
+        let filtered = filter.filter(raw, time: frame.timestamp)
+        smoothed = filtered
+        // While pinching, hold the cursor on the pinch point until the hand clearly moves (the fingertips
+        // closing shifts their midpoint a little — that must not scroll the page or miss the button).
+        var point = filtered
+        if isPinching, let anchor = pinchAnchor, !pinchDragEngaged {
+            if hypot(filtered.x - anchor.x, filtered.y - anchor.y) > Self.pinchDeadZone {
+                pinchDragEngaged = true
+            } else {
+                point = anchor
+            }
         }
-        smoothed = point
         cursor = point
 
         if isPinching {
@@ -237,7 +318,10 @@ final class HandGestureTracker {
                 if releaseFrames >= 2 {
                     isPinching = false
                     releaseFrames = 0
-                    onPinchEnded?(point)
+                    let end = pinchDragEngaged ? point : (pinchAnchor ?? point)
+                    pinchAnchor = nil
+                    pinchDragEngaged = false
+                    onPinchEnded?(end)
                     return
                 }
             } else {
@@ -251,6 +335,9 @@ final class HandGestureTracker {
                     engageFrames = 0
                     isPinching = true
                     palmStart = nil
+                    pinchAnchor = point
+                    pinchDragEngaged = false
+                    pinchStartTime = ProcessInfo.processInfo.systemUptime
                     onPinchBegan?(point)
                     return
                 }

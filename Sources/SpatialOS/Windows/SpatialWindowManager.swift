@@ -13,6 +13,12 @@ struct ViewerPose: Sendable {
     }
 }
 
+/// Independent pointer streams. Each has its own interaction state, so a finger on the screen and an air
+/// pinch in front of the camera work at the same time without ending each other's drags.
+enum PointerSource: Hashable, Sendable {
+    case touch, hand, trackpad
+}
+
 /// Owns every spatial window: lifecycle, arrangement (Spatial Snap Grid), cinema mode, focus / gaze,
 /// pointer interaction (touch, air pinch, trackpad) and layout persistence.
 @MainActor
@@ -44,10 +50,14 @@ final class SpatialWindowManager {
     @ObservationIgnored private(set) var pointerHit: WindowHit?
     @ObservationIgnored private var dwellCandidate: UUID?
     @ObservationIgnored private var dwellTime: Float = 0
-    @ObservationIgnored private var active: ActivePointer?
-    @ObservationIgnored private(set) var pinchAmount: Float = 0
+    @ObservationIgnored private var pointers: [PointerSource: ActivePointer] = [:]
     @ObservationIgnored private var lastLighting = RoomLighting()
     @ObservationIgnored private var lastViewer = ViewerPose(transform: matrix_identity_float4x4)
+    /// 0…1 smoothed background dim while a window is in cinema mode.
+    @ObservationIgnored private(set) var cinemaDim: Float = 0
+
+    /// 1 while any pointer is down on a window (reticle feedback).
+    var pinchAmount: Float { pointers.isEmpty ? 0 : 1 }
 
     private struct ActivePointer {
         enum Mode { case dragWindow, resizeWindow(startScale: Float, startDistance: Float), content, bar(WindowControl?) }
@@ -73,8 +83,19 @@ final class SpatialWindowManager {
         return windows.first { $0.id == id }
     }
 
-    /// Window currently being dragged / resized by a pointer.
-    var activeWindowID: UUID? { active?.windowID }
+    /// True while any pointer (touch, hand, trackpad) is interacting with window `id`.
+    func isInteracting(_ id: UUID) -> Bool {
+        pointers.values.contains { $0.windowID == id }
+    }
+
+    /// The single window that is "active" for rendering: the cinema screen, else the window under a pointer,
+    /// else the focused one. Only this window's web page is captured at 30 fps.
+    var primaryWindowID: UUID? {
+        if let cinema = windows.first(where: { $0.isCinema }) { return cinema.id }
+        if let touch = pointers[.touch] { return touch.windowID }
+        if let other = pointers.values.first { return other.windowID }
+        return window(focusedID)?.id ?? windows.last?.id
+    }
 
     var focusedWindow: SpatialWindow? { window(focusedID) ?? window(gazeWindowID) ?? windows.last }
 
@@ -134,9 +155,11 @@ final class SpatialWindowManager {
         audio.play(.close, at: window.position, windowID: window.id)
         window.content.stop()
         audio.unregister(windowID: window.id)
-        if active?.windowID == id { active = nil }
+        for (source, pointer) in pointers where pointer.windowID == id { pointers[source] = nil }
         if focusedID == id { focusedID = windows.last?.id }
         if gazeWindowID == id { gazeWindowID = nil }
+        // Closing the cinema screen brings every other window back.
+        if window.isCinema { updateCinemaVisibility() }
         revision += 1
         if autoArrange { arrangeInArc(viewer: lastViewer) }
         onWindowsChanged?()
@@ -153,15 +176,26 @@ final class SpatialWindowManager {
 
     // MARK: Spatial Snap Grid
 
-    /// Lays all windows out on a horizontal arc centred on the viewer (multiple rows when crowded).
+    /// Tidy: every free window side by side on a comfortable arc in front of the viewer, no overlaps
+    /// (spring-animated into place, re-anchored in the room afterwards).
+    func tidy(viewer: ViewerPose) {
+        arrangeInArc(viewer: viewer)
+    }
+
+    /// Lays all windows out on a horizontal arc centred on the viewer (multiple rows when crowded). Each
+    /// window's angular span includes a gap; each row's height includes the glass capsule and grab pill that
+    /// hang under the window, so neither windows nor their controls overlap.
     func arrangeInArc(viewer: ViewerPose) {
         let items = windows.filter { !$0.isCinema && !$0.isPinned }
         guard !items.isEmpty else { return }
         let origin = viewer.position
         let forward = viewer.horizontalForward
         let radius: Float = 1.65
-        let gap: Float = 0.09
-        let maxArc: Float = 2.2
+        let gap: Float = 0.10
+        let maxArc: Float = 2.3
+        /// Chrome under a window: gap + capsule + grab pill (+ its margin), in unscaled metres.
+        let chrome = ControlBarLayout.gap + ControlBarLayout.height + 0.05 + ControlBarLayout.grabHeight + 0.03
+        let rowGap: Float = 0.10
 
         func azimuth(of w: SpatialWindow) -> Float {
             let d = SIMD3<Float>(w.targetPosition.x - origin.x, 0, w.targetPosition.z - origin.z)
@@ -185,15 +219,18 @@ final class SpatialWindowManager {
             rowSpan += s
         }
 
-        let rowHeights: [Float] = rows.map { row in row.map { $0.geometry.height * $0.targetScale }.max() ?? 0.5 }
-        let totalHeight = rowHeights.reduce(0, +) + Float(max(rows.count - 1, 0)) * 0.12
-        let baseY = origin.y - 0.05
+        // Row slot = tallest window + its chrome; the window sits at the top of its slot.
+        let glassHeights: [Float] = rows.map { row in row.map { $0.geometry.height * $0.targetScale }.max() ?? 0.5 }
+        let slotHeights: [Float] = rows.map { row in row.map { ($0.geometry.height + chrome) * $0.targetScale }.max() ?? 0.7 }
+        let totalHeight = slotHeights.reduce(0, +) + Float(max(rows.count - 1, 0)) * rowGap
+        // Centre the glass (not the chrome) of a single row slightly below eye level.
+        let baseY = origin.y - 0.05 - (slotHeights.count == 1 ? (slotHeights[0] - glassHeights[0]) / 2 : 0)
         var cursorY = baseY + totalHeight / 2
 
         for (rowIndex, row) in rows.enumerated() {
-            let h = rowHeights[rowIndex]
+            let h = glassHeights[rowIndex]
             let centerY = cursorY - h / 2
-            cursorY -= h + 0.12
+            cursorY -= slotHeights[rowIndex] + rowGap
             let total = row.reduce(0) { $0 + span($1) } - gap
             var angle = total / 2
             for w in row {
@@ -215,13 +252,35 @@ final class SpatialWindowManager {
 
     // MARK: Per-window commands
 
+    /// Cinema Mode: the window becomes a giant curved screen, every other window is hidden and the
+    /// surroundings dim (see `cinemaDim`); toggling again (or closing it) restores everything.
     func toggleCinema(_ id: UUID, viewer: ViewerPose) {
         guard let w = window(id) else { return }
-        w.setCinema(!w.isCinema, viewer: viewer.position, forward: viewer.horizontalForward)
+        let entering = !w.isCinema
+        if entering {
+            // Only one cinema screen at a time.
+            for other in windows where other.isCinema && other.id != id {
+                other.setCinema(false, viewer: viewer.position, forward: viewer.horizontalForward)
+            }
+        }
+        w.setCinema(entering, viewer: viewer.position, forward: viewer.horizontalForward)
+        focus(id)
+        updateCinemaVisibility()
         haptics.play(.cinema)
         revision += 1
         if !w.isCinema && autoArrange { arrangeInArc(viewer: viewer) }
+        onWindowsChanged?()
     }
+
+    private func updateCinemaVisibility() {
+        let cinemaID = windows.first(where: { $0.isCinema })?.id
+        for w in windows { w.isHiddenByCinema = cinemaID != nil && w.id != cinemaID }
+        if cinemaID != nil {
+            for (source, pointer) in pointers where pointer.windowID != cinemaID { pointers[source] = nil }
+        }
+    }
+
+    var isCinemaActive: Bool { windows.contains { $0.isCinema } }
 
     func scale(_ id: UUID, by factor: Float, haptic: Bool = true) {
         guard let w = window(id), !w.isCinema else { return }
@@ -302,40 +361,74 @@ final class SpatialWindowManager {
         return best
     }
 
-    func pointerBegan(ray: Ray, viewer: ViewerPose) {
-        guard let hit = nearestHit(ray), let w = window(hit.windowID) else {
-            active = nil
-            return
+    /// Another source is already driving `id`'s page (one page receives one pointer stream at a time).
+    private func contentBusy(_ id: UUID, except source: PointerSource) -> Bool {
+        pointers.contains { entry in
+            guard entry.key != source, entry.value.windowID == id, case .content = entry.value.mode else { return false }
+            return true
         }
+    }
+
+    /// Returns true when the pointer landed on a window (a press on empty space returns false).
+    @discardableResult
+    func pointerBegan(ray: Ray, viewer: ViewerPose, source: PointerSource = .touch) -> Bool {
+        // A stale stream of the same source (hand lost mid-pinch) ends cleanly before the new one starts.
+        if let stale = pointers[source], case .content = stale.mode, let w = window(stale.windowID) {
+            w.content.pointerEnded(u: stale.lastU, v: stale.lastV, cancelled: true)
+        }
+        pointers[source] = nil
+        guard let hit = nearestHit(ray), let w = window(hit.windowID) else { return false }
         focus(w.id)
-        pinchAmount = 1
         haptics.play(.pinchDown)
         switch hit.region {
         case .bezel where !w.isCinema && !w.isPinned && !isFrozen:
             // Corner handle → resize.
             let startDistance = max(simd_length(hit.point - w.position), 0.05)
-            active = ActivePointer(windowID: w.id, mode: .resizeWindow(startScale: w.targetScale, startDistance: startDistance),
-                                   distance: hit.distance, grabOffset: .zero, lastU: hit.u, lastV: hit.v)
+            pointers[source] = ActivePointer(windowID: w.id,
+                                             mode: .resizeWindow(startScale: w.targetScale, startDistance: startDistance),
+                                             distance: hit.distance, grabOffset: .zero, lastU: hit.u, lastV: hit.v)
         case .grab where !w.isCinema && !w.isPinned && !isFrozen:
-            // The white grab pill is the only move handle: one finger, spring-damped follow.
-            active = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
-                                   grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v,
-                                   radius: simd_length(w.targetPosition - viewer.position))
+            // The white grab pill is the move handle: spring-damped follow.
+            pointers[source] = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
+                                             grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v,
+                                             radius: simd_length(w.targetPosition - viewer.position))
         case .grab:
-            active = nil
+            break
         case .bezel, .content:
             // Direct touch: the 3D hit point becomes the page's (x, y).
-            active = ActivePointer(windowID: w.id, mode: .content, distance: hit.distance,
-                                   grabOffset: .zero, lastU: hit.u, lastV: hit.v)
+            guard !contentBusy(w.id, except: source) else { return true }
+            pointers[source] = ActivePointer(windowID: w.id, mode: .content, distance: hit.distance,
+                                             grabOffset: .zero, lastU: hit.u, lastV: hit.v)
             w.content.pointerBegan(u: hit.u, v: hit.v)
         case .bar(let control):
-            active = ActivePointer(windowID: w.id, mode: .bar(control), distance: hit.distance,
-                                   grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v)
+            pointers[source] = ActivePointer(windowID: w.id, mode: .bar(control), distance: hit.distance,
+                                             grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v)
         }
+        return true
     }
 
-    func pointerMoved(ray: Ray, viewer: ViewerPose) {
-        guard let a = active, let w = window(a.windowID) else { return }
+    /// Air pinch held still on a page: turn it into a window move (visionOS "pinch and hold to grab").
+    /// The page sees a cancelled touch (no click). Returns true when the window is now being moved.
+    @discardableResult
+    func promoteToDrag(source: PointerSource, ray: Ray, viewer: ViewerPose) -> Bool {
+        guard let a = pointers[source], case .content = a.mode, let w = window(a.windowID),
+              !w.isCinema, !w.isPinned, !isFrozen, let hit = w.hit(ray) else { return false }
+        w.content.pointerEnded(u: a.lastU, v: a.lastV, cancelled: true)
+        pointers[source] = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
+                                         grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v,
+                                         radius: simd_length(w.targetPosition - viewer.position))
+        haptics.play(.snap)
+        return true
+    }
+
+    /// The pointer of `source` is scrolling / dragging inside a page.
+    func isOnContent(_ source: PointerSource) -> Bool {
+        guard let a = pointers[source], case .content = a.mode else { return false }
+        return true
+    }
+
+    func pointerMoved(ray: Ray, viewer: ViewerPose, source: PointerSource = .touch) {
+        guard let a = pointers[source], let w = window(a.windowID) else { return }
         switch a.mode {
         case .dragWindow:
             // Move along a sphere around the viewer; the critically damped spring in `tick` smooths it.
@@ -349,13 +442,14 @@ final class SpatialWindowManager {
             }
         case .content:
             if let h = w.hit(ray), case .content = h.region {
-                active?.lastU = h.u
-                active?.lastV = h.v
+                pointers[source]?.lastU = h.u
+                pointers[source]?.lastV = h.v
                 w.content.pointerMoved(u: h.u, v: h.v)
             } else if let h = w.hit(ray) {
-                active?.lastU = h.u.clamped(to: 0...1)
-                active?.lastV = h.v.clamped(to: 0...1)
-                w.content.pointerMoved(u: active?.lastU ?? h.u, v: active?.lastV ?? h.v)
+                let u = h.u.clamped(to: 0...1), v = h.v.clamped(to: 0...1)
+                pointers[source]?.lastU = u
+                pointers[source]?.lastV = v
+                w.content.pointerMoved(u: u, v: v)
             }
         case .resizeWindow(let startScale, let startDistance):
             // Intersect the ray with the window plane and scale by distance from the window centre.
@@ -374,14 +468,10 @@ final class SpatialWindowManager {
         }
     }
 
-    func pointerEnded(ray: Ray?, viewer: ViewerPose, cancelled: Bool = false) {
-        guard let a = active, let w = window(a.windowID) else {
-            active = nil
-            pinchAmount = 0
-            return
-        }
-        active = nil
-        pinchAmount = 0
+    func pointerEnded(ray: Ray?, viewer: ViewerPose, cancelled: Bool = false, source: PointerSource = .touch) {
+        guard let a = pointers[source] else { return }
+        pointers[source] = nil
+        guard let w = window(a.windowID) else { return }
         haptics.play(.pinchUp)
         switch a.mode {
         case .dragWindow:
@@ -434,12 +524,14 @@ final class SpatialWindowManager {
 
     /// - Parameters:
     ///   - gazeRay: eye/head/pointer ray used for hover focus.
-    ///   - reticleFallbackDistance: when set (VR), the gaze reticle is always drawn — at this distance along
-    ///     the gaze ray when it does not touch a window or panel.
+    ///   - reticleFallbackDistance: when set (VR, or a raised hand), the reticle is always drawn — at this
+    ///     distance along the gaze / hand ray when it does not touch a window or panel.
+    ///   - reticlePinch: 0…1 smoothed air-pinch amount (the ring tightens and glows even in empty air).
+    ///   - reticleHandCursor: draw the reticle as the 3D air-hand cursor ring (halo + glow on pinch).
     func tick(dt: Float, now: CFTimeInterval, viewer: ViewerPose, gazeRay: Ray, lighting: RoomLighting,
               panels: [SpatialPanel] = [], environment: EnvironmentState = .none,
               dwell: Float = 0, reticleScale: Float = 1, reticleOverride: SIMD3<Float>? = nil,
-              reticleFallbackDistance: Float? = nil) {
+              reticleFallbackDistance: Float? = nil, reticlePinch: Float = 0, reticleHandCursor: Bool = false) {
         lastViewer = viewer
         lastLighting = lighting
         let poseK = smoothingFactor(rate: 14, dt: dt)
@@ -470,9 +562,11 @@ final class SpatialWindowManager {
             dwellTime = 0
         }
 
+        let primaryID = primaryWindowID
+        cinemaDim += ((isCinemaActive ? 1 : 0) - cinemaDim) * smoothingFactor(rate: 5, dt: dt)
         for w in windows {
             // Pose: damped spring — snappy and slightly elastic under the finger, softer when settling.
-            let dragging = active?.windowID == w.id
+            let dragging = isInteracting(w.id)
             if isFrozen && !dragging {
                 w.velocity = .zero
             } else {
@@ -489,7 +583,8 @@ final class SpatialWindowManager {
             let attentionTarget: Float = hovered ? 1 : (w.id == focusedID ? 0.6 * recent : 0)
             w.attention += (attentionTarget - w.attention) * attentionK
 
-            w.content.tick(now: now, isFocused: hovered || w.id == focusedID)
+            // Exactly one window (the primary one) is captured at the active 30 fps rate.
+            w.content.tick(now: now, isFocused: w.id == primaryID)
         }
         audio.update(listener: viewer.transform, windows: windows, dt: dt)
 
@@ -501,17 +596,14 @@ final class SpatialWindowManager {
             point: reticlePoint,
             normal: reticlePoint.map { simd_normalize(viewer.position - $0) } ?? SIMD3<Float>(0, 0, 1),
             viewer: viewer.position,
-            pinch: pinchAmount,
+            pinch: max(pinchAmount, reticlePinch),
             dwell: dwell,
-            sizeScale: reticleScale)
+            sizeScale: reticleScale,
+            handCursor: reticleHandCursor)
         for binding in bindings {
-            binding.sync(windows: windows, lighting: lighting, reticle: reticle, panels: panels, environment: environment)
+            binding.sync(windows: windows, lighting: lighting, reticle: reticle, panels: panels, environment: environment,
+                         cinemaDim: cinemaDim)
         }
-    }
-
-    private var isDragWindow: Bool {
-        if let a = active, case .dragWindow = a.mode { return true }
-        return false
     }
 
     // MARK: Persistence

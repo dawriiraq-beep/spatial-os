@@ -80,6 +80,20 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] Extruded 3D glass slab behind every flat window (`GlassSlabMesh`, clear-coated PBR glass, matching rounded silhouette)
 - [x] ARKit camera + LiDAR off in VR and fully immersive worlds: gyroscope head pose (device-frame delta mapped to ARKit camera axes, magnetometer-corrected heading), phone view switches to a non-AR gyroscope camera; tracking freeze also halts pose integration
 
+## Phase 11 — visionOS-grade polish: instant camera, zero-lag capture, air hands, Home View, 6 worlds
+- [x] Instant live camera: `ARSessionController.start` runs the session synchronously (no map wait); the saved ARWorldMap is read + unarchived off the main actor and relocalizes afterwards; highest-resolution 60 fps back-camera format chosen once for every re-run; launch always at 0 % immersion with the camera-feed background
+- [x] Exit VR → `restoreLivePassthrough()`: world cleared, immersion 0 % rendered instantly, AR camera mode + `.cameraFeed()`, ARKit re-run; camera watchdog re-runs a stalled session (no grey / frozen backdrop)
+- [x] Power policy keyed on the dial target: ARKit stops only at 100 % (after the world faded fully in) or in VR, resumes the moment the dial drops below 100 %; dial detents at 0 % / 100 %
+- [x] Focus-based capture: exactly one primary window (cinema → pointer → focused) at 30 fps; all others 4 fps, one background capture per pump tick (round-robin); textures ≤ 1280×720 (portrait 720×1280), background captures ≤ 960×540; video `drawHierarchy` drawn at texture size; panel materials only re-assigned on change; shared panel placeholder (no per-panel DrawableQueue); unused `.sceneDepth` dropped
+- [x] Back-camera hands: Vision at 30 Hz on its own queue with upright `.right` orientation (mapping back to sensor space before `displayTransform`), One-Euro cursor filter, pinch dead zone (air tap never scrolls), pinch-and-hold 0.45 s grabs a window, independent `.hand` / `.touch` / `.trackpad` pointer streams (touch and air pinch work at the same time)
+- [x] 3D air cursor ring (reticle hand mode): follows the hand ray onto windows / panels or 1 m out, halo while hovering, tightens into a glowing ring on pinch
+- [x] Roll lock: `SpatialWindow.orientation` / `targetOrientation` are projected to pure yaw in `didSet` (ARKit anchor refinements, restored layouts, drags)
+- [x] Tidy: arc arrangement counts the capsule + grab pill under every window (no overlapping rows); dock "Tidy" glyph, control-center "Tidy"
+- [x] Cinema Mode button on every window capsule: 3 m-radius ~95° curved screen, other windows hidden, surroundings dimmed by a fading dark sphere; one cinema screen at a time
+- [ ] Six Metal 360° worlds (Alpine Lake Dawn, Desert Night Stars, Above the Clouds, Tropical Lagoon, IMAX Theater with ambilight, Rainy Neon Loft) with per-world particles and directional light; progressive portal blend 1 %→100 %
+- [ ] visionOS Home View: curved 3-row 3D grid of glossy round icons (sprite glass), hover lift + glow + parallax depth, Apps / Worlds tabs, paging
+- [ ] Spatial Workspaces: save / restore named window arrangements (viewer-relative), world and immersion included
+
 ## Verification status
 
 | Check | Result |

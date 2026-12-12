@@ -46,6 +46,13 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     @ObservationIgnored private var mappingStatus: ARFrame.WorldMappingStatus = .notAvailable
     @ObservationIgnored private var autosaveTask: Task<Void, Never>?
     @ObservationIgnored private var pendingRestore = false
+    @ObservationIgnored private var relocalizeTask: Task<Void, Never>?
+    /// The session was asked to run (false after `pause()`); used by the camera watchdog.
+    @ObservationIgnored private(set) var isRunning = false
+    /// Uptime of the newest camera frame (or of the last `run`, so a fresh start gets a grace period).
+    @ObservationIgnored private(set) var lastFrameUptime: TimeInterval = 0
+    /// Camera format in use, e.g. "1920×1440 @ 60 fps" (shown by the status dot).
+    private(set) var videoFormatText = "—"
 
     /// Called on every frame on the main actor (hand tracking input etc.).
     @ObservationIgnored var onFrame: (@MainActor (ARFrame) -> Void)?
@@ -63,33 +70,90 @@ final class ARSessionController: NSObject, ARSessionDelegate {
 
     // MARK: Session lifecycle
 
-    func start(restoringSavedMap: Bool) async {
-        var map: ARWorldMap?
-        if restoringSavedMap, let data = await WorldMapStore.shared.loadMap() {
-            map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data)
-            if map == nil { statusMessage = "Saved room map could not be read; starting fresh." }
-        }
-        hasSavedMap = await WorldMapStore.shared.hasMap()
-        pendingRestore = true
-        isRelocalized = (map == nil)
-        let config = makeConfiguration(initialMap: map)
-        session.run(config, options: map == nil ? [] : [.resetTracking, .removeExistingAnchors])
-        if map != nil { statusMessage = "Look around to relocalize your saved room…" }
+    /// Starts (or resumes) the back camera immediately — the live room is on screen within the first frames.
+    /// With `restoringSavedMap` the saved ARWorldMap is read and unarchived off the main actor afterwards and,
+    /// if one exists, the session is re-run with it to relocalize (the camera keeps streaming meanwhile).
+    func start(restoringSavedMap: Bool) {
+        relocalizeTask?.cancel()
+        relocalizeTask = nil
+        isRunning = true
+        lastFrameUptime = ProcessInfo.processInfo.systemUptime
+        isRelocalized = true
+        session.run(makeConfiguration(initialMap: nil), options: [])
         startAutosave()
+        guard restoringSavedMap else {
+            pendingRestore = true
+            return
+        }
+        // Layout restore waits for the map decision so windows are never placed in the wrong frame.
+        pendingRestore = false
+        relocalizeTask = Task { [weak self] in
+            let data = await WorldMapStore.shared.loadMap()
+            let exists = await WorldMapStore.shared.hasMap()
+            var box: UncheckedBox<ARWorldMap>?
+            if let data {
+                box = await Task.detached(priority: .userInitiated) { () -> UncheckedBox<ARWorldMap>? in
+                    guard let map = try? NSKeyedUnarchiver.unarchivedObject(ofClass: ARWorldMap.self, from: data) else {
+                        return nil
+                    }
+                    return UncheckedBox(map)
+                }.value
+            }
+            guard let self, !Task.isCancelled, self.isRunning else { return }
+            self.applyLoadedMap(box?.value, fileExists: exists, hadData: data != nil)
+        }
+    }
+
+    private func applyLoadedMap(_ map: ARWorldMap?, fileExists: Bool, hadData: Bool) {
+        hasSavedMap = fileExists
+        pendingRestore = true
+        guard let map else {
+            if hadData { statusMessage = "Saved room map could not be read; starting fresh." }
+            return
+        }
+        isRelocalized = false
+        session.run(makeConfiguration(initialMap: map), options: [.resetTracking, .removeExistingAnchors])
+        lastFrameUptime = ProcessInfo.processInfo.systemUptime
+        statusMessage = "Look around to relocalize your saved room…"
     }
 
     func pause() {
+        relocalizeTask?.cancel()
+        relocalizeTask = nil
         autosaveTask?.cancel()
+        isRunning = false
         session.pause()
+    }
+
+    /// Camera watchdog: the session should be running but no frame arrived for a while (interrupted
+    /// camera, a resume that never delivered) — run the configuration again.
+    func restartIfStalled(now: TimeInterval, timeout: TimeInterval = 1.6) -> Bool {
+        guard isRunning, now - lastFrameUptime > timeout else { return false }
+        lastFrameUptime = now
+        session.run(makeConfiguration(initialMap: nil), options: [])
+        return true
     }
 
     func resetSpace() async {
         await WorldMapStore.shared.clear()
         hasSavedMap = false
         pendingRestore = false
+        isRunning = true
+        lastFrameUptime = ProcessInfo.processInfo.systemUptime
         session.run(makeConfiguration(initialMap: nil), options: [.resetTracking, .removeExistingAnchors, .resetSceneReconstruction])
         statusMessage = "Space reset."
     }
+
+    /// Highest-resolution 60 fps back-camera format (iPhone 16 Pro Max: 1920×1440 @ 60). Chosen the same way
+    /// for every re-run so reconstruction toggles never switch formats (which would restart the camera).
+    private static let preferredVideoFormat: ARConfiguration.VideoFormat? = {
+        let formats = ARWorldTrackingConfiguration.supportedVideoFormats.filter {
+            $0.captureDevicePosition == .back && $0.framesPerSecond >= 60
+        }
+        return formats.max { a, b in
+            a.imageResolution.width * a.imageResolution.height < b.imageResolution.width * b.imageResolution.height
+        }
+    }()
 
     private func makeConfiguration(initialMap: ARWorldMap?) -> ARWorldTrackingConfiguration {
         let config = ARWorldTrackingConfiguration()
@@ -97,13 +161,17 @@ final class ARSessionController: NSObject, ARSessionDelegate {
         config.planeDetection = [.horizontal, .vertical]
         config.isLightEstimationEnabled = true
         config.environmentTexturing = .automatic
+        if let format = Self.preferredVideoFormat {
+            config.videoFormat = format
+        }
+        let format = config.videoFormat
+        let text = "\(Int(format.imageResolution.width))×\(Int(format.imageResolution.height)) @ \(format.framesPerSecond) fps"
+        if text != videoFormatText { videoFormatText = text }
         if reconstructionOn, ARWorldTrackingConfiguration.supportsSceneReconstruction(.mesh) {
             config.sceneReconstruction = .mesh
         }
-        // LiDAR scene depth: real walls / objects hide virtual windows behind them.
-        if ARWorldTrackingConfiguration.supportsFrameSemantics(.sceneDepth) {
-            config.frameSemantics.insert(.sceneDepth)
-        }
+        // Occlusion comes from the LiDAR mesh (RealityKit `.occlusion`); the per-frame `.sceneDepth` map is
+        // not read anywhere, so it is not requested (saves a 60 Hz depth pipeline).
         if enableFaceGaze, ARWorldTrackingConfiguration.supportsUserFaceTracking {
             config.userFaceTrackingEnabled = true
         }
@@ -197,6 +265,7 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     nonisolated func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }
 
     private func handle(frame: ARFrame) {
+        lastFrameUptime = ProcessInfo.processInfo.systemUptime
         cameraTransform = frame.camera.transform
         lastCaptured = frame.capturedImage
         if let light = frame.lightEstimate {

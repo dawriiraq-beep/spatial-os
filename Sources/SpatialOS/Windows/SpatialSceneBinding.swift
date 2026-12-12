@@ -9,6 +9,7 @@ final class ReticleEntity {
     private var material: CustomMaterial?
     private var lastPinch: Float = -1
     private var lastDwell: Float = -1
+    private var lastHand: Float = -1
 
     init(sortGroup: ModelSortGroup) {
         let mesh = MeshResource.generatePlane(width: 0.05, height: 0.05)
@@ -24,8 +25,10 @@ final class ReticleEntity {
         entity.isEnabled = false
     }
 
+    /// `handCursor` draws the 3D air-hand cursor: a larger ring with a soft halo that tightens into a bright
+    /// glowing ring while pinching.
     func update(point: SIMD3<Float>?, normalTowardViewer: SIMD3<Float>, viewer: SIMD3<Float>,
-                pinch: Float, dwell: Float, sizeScale: Float) {
+                pinch: Float, dwell: Float, sizeScale: Float, handCursor: Bool) {
         guard let point else {
             entity.isEnabled = false
             return
@@ -34,14 +37,49 @@ final class ReticleEntity {
         let distance = max(simd_length(viewer - point), 0.3)
         let position = point + normalTowardViewer * 0.006
         entity.position = position
-        entity.scale = SIMD3<Float>(repeating: distance * 0.55 * sizeScale)
+        entity.scale = SIMD3<Float>(repeating: distance * 0.55 * sizeScale * (handCursor ? 1.35 : 1))
         entity.look(at: viewer, from: position, relativeTo: nil)
-        if var m = material, abs(pinch - lastPinch) > 0.01 || abs(dwell - lastDwell) > 0.004 {
+        let hand: Float = handCursor ? 1 : 0
+        if var m = material, abs(pinch - lastPinch) > 0.01 || abs(dwell - lastDwell) > 0.004 || hand != lastHand {
             lastPinch = pinch
             lastDwell = dwell
-            m.custom.value = SIMD4<Float>(pinch, dwell, 0, 0)
+            lastHand = hand
+            m.custom.value = SIMD4<Float>(pinch, dwell, hand, 0)
             material = m
             entity.model?.materials = [m]
+        }
+    }
+}
+
+/// Large dark sphere around the viewer that dims the room / world while a window is in cinema mode.
+@MainActor
+final class CinemaDimmer {
+    let entity = ModelEntity()
+    private var material = PhysicallyBasedMaterial()
+    private var applied: Float = -1
+
+    init(sortGroup: ModelSortGroup) {
+        material.baseColor = .init(tint: .black)
+        material.roughness = 1.0
+        material.metallic = 0.0
+        material.specular = 0.0
+        material.faceCulling = .none
+        material.blending = .transparent(opacity: .init(floatLiteral: 0.0))
+        entity.model = ModelComponent(mesh: MeshResource.generateSphere(radius: 24), materials: [material])
+        // After the 360° world (-100 / -90), before every window and panel.
+        entity.components.set(ModelSortGroupComponent(group: sortGroup, order: -80))
+        entity.isEnabled = false
+    }
+
+    func update(dim: Float, viewer: SIMD3<Float>) {
+        let value = clamp(dim, 0, 1) * 0.82
+        entity.isEnabled = value > 0.005
+        guard entity.isEnabled else { return }
+        entity.position = viewer
+        if abs(value - applied) > 0.01 {
+            applied = value
+            material.blending = .transparent(opacity: .init(floatLiteral: value))
+            entity.model?.materials = [material]
         }
     }
 }
@@ -67,6 +105,7 @@ struct ReticleState {
     var pinch: Float
     var dwell: Float = 0
     var sizeScale: Float = 1
+    var handCursor = false
 }
 
 /// All visuals of one RealityKit scene root: windows, floating panels, immersive environment and the
@@ -80,21 +119,25 @@ final class SpatialSceneBinding {
     private var panelVisuals: [String: PanelVisual] = [:]
     private let reticle: ReticleEntity
     private let environment: EnvironmentVisual
+    private let dimmer: CinemaDimmer
 
     init(isPrimary: Bool) {
         self.isPrimary = isPrimary
         reticle = ReticleEntity(sortGroup: sortGroup)
         environment = EnvironmentVisual(sortGroup: sortGroup)
+        dimmer = CinemaDimmer(sortGroup: sortGroup)
         root.name = isPrimary ? "spatial-root-primary" : "spatial-root-external"
         root.addChild(environment.sphere)
         root.addChild(environment.ground)
         root.addChild(environment.particles)
+        root.addChild(dimmer.entity)
         root.addChild(reticle.entity)
     }
 
     func sync(windows: [SpatialWindow], lighting: RoomLighting, reticle state: ReticleState,
-              panels: [SpatialPanel] = [], environment envState: EnvironmentState = .none) {
+              panels: [SpatialPanel] = [], environment envState: EnvironmentState = .none, cinemaDim: Float = 0) {
         environment.sync(envState)
+        dimmer.update(dim: cinemaDim, viewer: state.viewer)
 
         let liveIDs = Set(windows.map(\.id))
         for (id, visual) in visuals where !liveIDs.contains(id) {
@@ -135,6 +178,6 @@ final class SpatialSceneBinding {
         }
 
         reticle.update(point: state.point, normalTowardViewer: state.normal, viewer: state.viewer,
-                       pinch: state.pinch, dwell: state.dwell, sizeScale: state.sizeScale)
+                       pinch: state.pinch, dwell: state.dwell, sizeScale: state.sizeScale, handCursor: state.handCursor)
     }
 }

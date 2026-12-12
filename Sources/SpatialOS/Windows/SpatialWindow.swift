@@ -164,12 +164,20 @@ final class SpatialWindow: Identifiable {
 
     var title: String
     var position: SIMD3<Float>
-    var orientation: simd_quatf
+    /// Always a pure yaw: windows never pitch, roll or flip, whatever writes the orientation (ARKit anchor
+    /// refinements, restored layouts, drags). Re-assigning inside `didSet` does not re-trigger it.
+    var orientation: simd_quatf {
+        didSet { orientation = yawOnly(orientation) }
+    }
     var scale: Float = 1
 
     var targetPosition: SIMD3<Float>
-    var targetOrientation: simd_quatf
+    var targetOrientation: simd_quatf {
+        didSet { targetOrientation = yawOnly(targetOrientation) }
+    }
     var targetScale: Float = 1
+    /// Another window is in cinema mode: this one is hidden and not hit-testable until cinema ends.
+    var isHiddenByCinema = false
 
     private(set) var geometry: WindowGeometry
     private(set) var geometryRevision = 0
@@ -197,9 +205,9 @@ final class SpatialWindow: Identifiable {
         self.title = content.title
         self.flatWidth = width
         self.position = position
-        self.orientation = orientation
+        self.orientation = yawOnly(orientation)
         self.targetPosition = position
-        self.targetOrientation = orientation
+        self.targetOrientation = yawOnly(orientation)
         let aspect = max(content.contentAspect, 0.2)
         self.geometry = .flat(width: width, height: width / aspect)
     }
@@ -210,20 +218,22 @@ final class SpatialWindow: Identifiable {
 
     // MARK: Cinema
 
-    /// Switches between a flat window and a curved cinema screen wrapped around the viewer.
+    /// Switches between a flat window and a giant curved cinema screen wrapped around the viewer
+    /// (3 m radius, ~95° wide, centred slightly above eye level).
     func setCinema(_ enabled: Bool, viewer: SIMD3<Float>, forward: SIMD3<Float>) {
         guard enabled != isCinema else { return }
         if enabled {
             restorePose = (targetPosition, targetOrientation, targetScale, geometry)
             let flatForward = simd_normalize(SIMD3<Float>(forward.x, 0, forward.z).isZeroLength ? SIMD3<Float>(0, 0, -1)
                                               : SIMD3<Float>(forward.x, 0, forward.z))
-            let radius: Float = 2.4
-            let width = radius * 1.45
+            let radius: Float = 3.0
             let aspect = max(content.contentAspect, 0.2)
-            let height = min(width / aspect, 2.6)
+            // Portrait feeds get a tall screen instead of an absurdly wide one.
+            let height = min(radius * 1.65 / aspect, 3.0)
+            let width = min(height * aspect, radius * 1.65)
             geometry = .curved(width: width, height: height, radius: radius)
             targetScale = 1
-            targetPosition = SIMD3<Float>(viewer.x, viewer.y, viewer.z) + flatForward * radius
+            targetPosition = SIMD3<Float>(viewer.x, viewer.y + 0.12, viewer.z) + flatForward * radius
             targetOrientation = yawFacing(-flatForward)
             isCinema = true
         } else {
@@ -256,6 +266,7 @@ final class SpatialWindow: Identifiable {
     }
 
     func hit(_ ray: Ray) -> WindowHit? {
+        guard !isHiddenByCinema else { return nil }
         let inv = simd_inverse(orientation)
         let localOrigin = (inv.act(ray.origin - position)) / scale
         let localDir = inv.act(ray.direction) / scale

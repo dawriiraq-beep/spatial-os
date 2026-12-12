@@ -25,7 +25,7 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     private(set) var canGoForward = false
 
     var controls: [WindowControl] {
-        [.back, .reload, .keyboard, .recenter, .smaller, .larger, .close]
+        [.back, .reload, .keyboard, .cinema, .recenter, .smaller, .larger, .close]
     }
 
     var persistedURL: String? { webView.url?.absoluteString }
@@ -94,8 +94,11 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         view.customUserAgent = service.userAgent
         self.webView = view
 
-        // ~1.5× the CSS viewport (long edge ≤ 2048 px): sharp text in the headset, cheap to upload at 30 fps.
-        let textureScale = min(1.5, 2048 / max(service.viewport.width, service.viewport.height))
+        // Texture fits inside 1280×720 (720×1280 for portrait feeds): sharp enough on a 1.6 m window, cheap to
+        // capture and upload. Background windows are captured at 0.75 of it (≤ 960×540).
+        let landscape = service.viewport.width >= service.viewport.height
+        let box = landscape ? CGSize(width: 1280, height: 720) : CGSize(width: 720, height: 1280)
+        let textureScale = min(box.width / service.viewport.width, box.height / service.viewport.height)
         self.texture = try LiveTexture(width: Int((service.viewport.width * textureScale).rounded()),
                                        height: Int((service.viewport.height * textureScale).rounded()))
         super.init()
@@ -140,10 +143,17 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
 
     // MARK: 30 Hz pump — capture
 
-    /// Called by `WebFramePump` on its own 30 Hz clock.
-    func pump(now: CFTimeInterval) {
-        guard active else { return }
-        if now - lastVideoPoll > 1.5 {
+    /// The one window the user is working with (set every frame by the window manager). Only it is
+    /// captured at 30 fps; every other window drops to the background rate (4 fps) and resolution.
+    var isActiveWindow: Bool { isFocused }
+
+    /// Called by `WebFramePump` on its own 30 Hz clock. Background windows may only start a capture when the
+    /// pump grants them the tick's single background slot (`mayCaptureBackground`), so they never bunch up.
+    /// Returns true when a capture was started.
+    @discardableResult
+    func pump(now: CFTimeInterval, mayCaptureBackground: Bool) -> Bool {
+        guard active else { return false }
+        if now - lastVideoPoll > (isFocused ? 1.5 : 4.0) {
             lastVideoPoll = now
             pollVideoState()
         }
@@ -151,17 +161,21 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
             lastGainApply = now
             applyGain()
         }
+        guard isFocused || mayCaptureBackground else { return false }
         let governor = ThermalGovernor.shared
         let fps = max(isFocused ? governor.focusedWebFPS : governor.backgroundWebFPS, 1)
-        guard !captureInFlight, !texture.isUploading, now - lastCapture >= 0.92 / fps else { return }
+        guard !captureInFlight, !texture.isUploading, now - lastCapture >= 0.92 / fps else { return false }
         lastCapture = now
-        capture(resolution: isFocused ? 1.0 : governor.inactiveResolutionScale)
+        capture(resolution: isFocused ? governor.activeResolutionScale : governor.inactiveResolutionScale)
+        return true
     }
 
     private func capture(resolution: Double) {
         if videoPlaying {
-            // Hardware-decoded video layers only appear in a render-server capture; 1× CSS size keeps it cheap.
-            let scale = CGFloat(max(resolution, 0.35))
+            // Hardware-decoded video layers only appear in a render-server capture (main thread, synchronous),
+            // drawn straight at the texture size (≤ 1280×720; background ≤ 960×540) so it stays short.
+            let fit = min(CGFloat(texture.pixelWidth) / viewport.width, CGFloat(texture.pixelHeight) / viewport.height)
+            let scale = max(fit * CGFloat(resolution), 0.3)
             if videoRenderer == nil || videoRendererScale != scale {
                 let format = UIGraphicsImageRendererFormat()
                 format.scale = scale
