@@ -204,7 +204,9 @@ jobs:
           PY
           cat sim.env
           cat sim.env >> "$GITHUB_ENV"
-          source sim.env
+          UDID=$(grep '^UDID=' sim.env | cut -d= -f2-)
+          SIM_NAME=$(grep '^SIM_NAME=' sim.env | cut -d= -f2-)
+          SIM_RUNTIME=$(grep '^SIM_RUNTIME=' sim.env | cut -d= -f2-)
           # Software keyboard on (no hardware keyboard), so an iOS keyboard popping up would be visible.
           defaults write com.apple.iphonesimulator ConnectHardwareKeyboard -bool false || true
           xcrun simctl boot "$UDID" || true
