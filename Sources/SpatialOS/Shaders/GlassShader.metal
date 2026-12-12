@@ -90,7 +90,8 @@ void glassSurface(realitykit::surface_parameters params)
     float3 v = normalize(params.geometry().view_direction());
     float fresnel = pow(1.0 - clamp(abs(dot(n, v)), 0.0, 1.0), 3.0);
 
-    float4 tex = params.textures().custom().sample(kContentSampler, tuv);
+    // RealityKit texture samples are half4; widen explicitly.
+    float4 tex = float4(params.textures().custom().sample(kContentSampler, tuv));
     float3 texLinear = srgbToLinear(tex.rgb);
 
     if (isBar) {
