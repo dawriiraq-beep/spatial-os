@@ -52,7 +52,12 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
             > build/xcodebuild.log 2>&1; then
-            echo "::error::xcodebuild archive failed — last 50 log lines:"
+            echo "::error::xcodebuild archive failed"
+            # One annotation per compiler error so details show on the run page without opening the log.
+            grep -E "error:" build/xcodebuild.log | sort -u | head -40 | while IFS= read -r line; do
+              echo "::error::${line//%/%25}"
+            done
+            echo "---- last 50 log lines ----"
             tail -n 50 build/xcodebuild.log
             exit 1
           fi

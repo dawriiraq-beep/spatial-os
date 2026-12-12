@@ -59,11 +59,17 @@ enum GlassKeyboardLayout {
             func row(_ s: String) -> [KeyDef] {
                 s.map { String($0) }.map { KeyDef(id: "k:\($0)", label: transform($0), weight: 1) }
             }
-            return [row("qwertyuiop") + [back],
-                    row("asdfghjkl") + [ret],
-                    [KeyDef(id: "act:shift", label: shift ? "⇧" : "⇪", weight: 1.5, style: shift ? .accent : .action)]
-                        + row("zxcvbnm") + [KeyDef(id: "k:?", label: "?", weight: 1), KeyDef(id: "k:!", label: "!", weight: 1)],
-                    bottom]
+            let shiftKey = KeyDef(id: "act:shift", label: shift ? "⇧" : "⇪", weight: 1.5, style: shift ? .accent : .action)
+            let question = KeyDef(id: "k:?", label: "?", weight: 1)
+            let bang = KeyDef(id: "k:!", label: "!", weight: 1)
+            var row1: [KeyDef] = row("qwertyuiop")
+            row1.append(back)
+            var row2: [KeyDef] = row("asdfghjkl")
+            row2.append(ret)
+            var row3: [KeyDef] = [shiftKey]
+            row3.append(contentsOf: row("zxcvbnm"))
+            row3.append(contentsOf: [question, bang])
+            return [row1, row2, row3, bottom]
         case .arabic:
             return [letters(["ض", "ص", "ث", "ق", "ف", "غ", "ع", "ه", "خ", "ح", "ج", "د"]) + [back],
                     letters(["ش", "س", "ي", "ب", "ل", "ا", "ت", "ن", "م", "ك", "ط"]) + [ret],
