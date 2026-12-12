@@ -15,7 +15,7 @@ enum LiveTextureError: Error {
     case placeholderFailed
 }
 
-/// Shared Metal objects for texture uploads.
+/// Shared Metal objects for main-thread texture work (panels, passthrough, assistant snapshots).
 @MainActor
 enum MetalContext {
     static let device: MTLDevice? = MTLCreateSystemDefaultDevice()
@@ -31,20 +31,109 @@ enum MetalContext {
     static let library: MTLLibrary? = device?.makeDefaultLibrary()
 }
 
-/// A RealityKit texture that can be refreshed every frame with a CVPixelBuffer (video)
-/// or CGImage (web snapshots) through a DrawableQueue — no CPU readback, no texture re-creation.
+/// One frame waiting to be drawn into a drawable's texture by the upload worker.
+struct TextureUploadJob: @unchecked Sendable {
+    let image: CIImage
+    let texture: MTLTexture
+    let width: Int
+    let height: Int
+    let measureAverage: Bool
+}
+
+/// Background GPU uploader. Scales / flips each frame into its drawable texture and measures the average
+/// colour entirely off the main thread, so the 120 Hz render + touch loop never waits on a texture upload or
+/// a GPU readback. `CIContext` and `MTLCommandQueue` are thread-safe; all work is serialized on one queue.
+final class TextureUploadWorker: @unchecked Sendable {
+    static let shared = TextureUploadWorker()
+
+    private let queue = DispatchQueue(label: "com.spatialos.texture-upload", qos: .userInitiated)
+    private let commandQueue: MTLCommandQueue?
+    private let context: CIContext?
+    private let colorSpace: CGColorSpace
+
+    private init() {
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        colorSpace = space
+        let device = MTLCreateSystemDefaultDevice()
+        commandQueue = device?.makeCommandQueue()
+        if let device {
+            context = CIContext(mtlDevice: device, options: [
+                .cacheIntermediates: false,
+                .workingColorSpace: space,
+                .outputColorSpace: space
+            ])
+        } else {
+            context = nil
+        }
+    }
+
+    /// Draws `job` on the worker queue, then calls `completion` on the main actor with the average colour
+    /// (when requested) once the GPU has finished writing the texture.
+    func upload(_ job: TextureUploadJob, completion: @escaping @MainActor @Sendable (SIMD3<Float>?) -> Void) {
+        queue.async { [self] in
+            let average = self.render(job)
+            Task { @MainActor in completion(average) }
+        }
+    }
+
+    /// Aspect-fits the image into the texture over a near-black background and flips it from CoreImage's
+    /// bottom-left origin to the texture's top-left origin.
+    private func render(_ job: TextureUploadJob) -> SIMD3<Float>? {
+        guard let context, let commandQueue, let commandBuffer = commandQueue.makeCommandBuffer() else { return nil }
+        let image = job.image
+        let extent = image.extent
+        guard extent.width > 0, extent.height > 0, extent.width.isFinite, extent.height.isFinite else { return nil }
+
+        let target = CGRect(x: 0, y: 0, width: job.width, height: job.height)
+        let scale = min(target.width / extent.width, target.height / extent.height)
+        var transform = CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
+        transform = transform.scaledBy(x: scale, y: scale)
+        let offsetX = (target.width - extent.width * scale) / 2
+        let offsetY = (target.height - extent.height * scale) / 2
+        transform = transform.concatenating(CGAffineTransform(translationX: offsetX, y: offsetY))
+        let fitted = image.transformed(by: transform)
+        let background = CIImage(color: CIColor(red: 0.02, green: 0.02, blue: 0.02, alpha: 1)).cropped(to: target)
+        let composed = fitted.composited(over: background)
+        let flipped = composed.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -target.height))
+
+        context.render(flipped, to: job.texture, commandBuffer: commandBuffer, bounds: target, colorSpace: colorSpace)
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        guard job.measureAverage else { return nil }
+        return averageColor(of: image, context: context)
+    }
+
+    private func averageColor(of image: CIImage, context: CIContext) -> SIMD3<Float>? {
+        let filter = CIFilter.areaAverage()
+        filter.inputImage = image
+        filter.extent = image.extent
+        guard let output = filter.outputImage else { return nil }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        context.render(output, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
+                       format: .RGBA8, colorSpace: colorSpace)
+        let linear = { (v: UInt8) -> Float in powf(Float(v) / 255, 2.2) }
+        return SIMD3<Float>(linear(pixel[0]), linear(pixel[1]), linear(pixel[2]))
+    }
+}
+
+/// A RealityKit texture refreshed through a `DrawableQueue` with CVPixelBuffers (PC mirror video) or
+/// CGImages (web captures). The main thread only takes a drawable and hands the frame to
+/// `TextureUploadWorker`; scaling, the GPU upload and the colour readback happen in the background and the
+/// drawable is presented back on the main actor. No texture is re-created per frame.
 @MainActor
 final class LiveTexture {
     let resource: TextureResource
     let pixelWidth: Int
     let pixelHeight: Int
     private let queue: TextureResource.DrawableQueue
-    private let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     private(set) var framesPresented = 0
     /// Average colour (linear) of the latest frames; drives ambient light spill in IMAX mode.
     private(set) var averageColor = SIMD3<Float>(0.1, 0.1, 0.12)
     /// Latest frame for the vision assistant.
     private(set) var lastImage: CIImage?
+    /// A frame is still being drawn on the worker; newer frames are dropped until it is presented.
+    private(set) var isUploading = false
 
     init(width: Int, height: Int) throws {
         guard MetalContext.device != nil else { throw LiveTextureError.noMetalDevice }
@@ -76,57 +165,31 @@ final class LiveTexture {
     }
 
     func present(pixelBuffer: CVPixelBuffer) {
-        present(image: CIImage(cvPixelBuffer: pixelBuffer))
+        submit(CIImage(cvPixelBuffer: pixelBuffer))
     }
 
     func present(cgImage: CGImage) {
-        present(image: CIImage(cgImage: cgImage))
+        submit(CIImage(cgImage: cgImage))
     }
 
-    /// Aspect-fit the image into the texture, flipping from CoreImage's bottom-left origin to the
-    /// texture's top-left origin, and upload it through a drawable.
-    func present(image: CIImage) {
-        guard let ci = MetalContext.ciContext, let commandQueue = MetalContext.commandQueue else { return }
-        guard let drawable = try? queue.nextDrawable() else { return }
-        guard let commandBuffer = commandQueue.makeCommandBuffer() else { return }
-
-        let extent = image.extent
-        guard extent.width > 0, extent.height > 0 else { return }
-        let target = CGRect(x: 0, y: 0, width: pixelWidth, height: pixelHeight)
-        let scale = min(target.width / extent.width, target.height / extent.height)
-        let scaledW = extent.width * scale
-        let scaledH = extent.height * scale
-        var transform = CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
-        transform = transform.scaledBy(x: scale, y: scale)
-        let offsetX = (target.width - scaledW) / 2
-        let offsetY = (target.height - scaledH) / 2
-        transform = transform.concatenating(CGAffineTransform(translationX: offsetX, y: offsetY))
-        let fitted = image.transformed(by: transform)
-        let background = CIImage(color: CIColor(red: 0.02, green: 0.02, blue: 0.02, alpha: 1)).cropped(to: target)
-        let composed = fitted.composited(over: background)
-        // CoreImage renders bottom-up into Metal textures; flip so row 0 is the top of the picture.
-        let flipped = composed.transformed(by: CGAffineTransform(scaleX: 1, y: -1)
-            .translatedBy(x: 0, y: -target.height))
-
-        ci.render(flipped, to: drawable.texture, commandBuffer: commandBuffer, bounds: target, colorSpace: colorSpace)
-        commandBuffer.commit()
-        drawable.present()
+    /// Queues `image` for upload. Returns false (frame dropped) while the previous frame is still in flight.
+    @discardableResult
+    func submit(_ image: CIImage) -> Bool {
+        guard !isUploading else { return false }
+        guard let drawable = try? queue.nextDrawable() else { return false }
+        isUploading = true
         framesPresented += 1
         lastImage = image
-        if framesPresented % 15 == 1 { updateAverage(image) }
-    }
-
-    private func updateAverage(_ image: CIImage) {
-        guard let ci = MetalContext.ciContext else { return }
-        let filter = CIFilter.areaAverage()
-        filter.inputImage = image
-        filter.extent = image.extent
-        guard let output = filter.outputImage else { return }
-        var pixel = [UInt8](repeating: 0, count: 4)
-        ci.render(output, toBitmap: &pixel, rowBytes: 4, bounds: CGRect(x: 0, y: 0, width: 1, height: 1),
-                  format: .RGBA8, colorSpace: colorSpace)
-        let linear = { (v: UInt8) -> Float in powf(Float(v) / 255, 2.2) }
-        averageColor = SIMD3<Float>(linear(pixel[0]), linear(pixel[1]), linear(pixel[2]))
+        let job = TextureUploadJob(image: image, texture: drawable.texture, width: pixelWidth, height: pixelHeight,
+                                   measureAverage: framesPresented % 15 == 1)
+        let drawableBox = UncheckedBox(drawable)
+        TextureUploadWorker.shared.upload(job) { [weak self] average in
+            drawableBox.value.present()
+            guard let self else { return }
+            self.isUploading = false
+            if let average { self.averageColor = average }
+        }
+        return true
     }
 
     /// JPEG of the most recent frame (max edge 1280 px) for the AI assistant.
@@ -135,6 +198,7 @@ final class LiveTexture {
         let extent = image.extent
         let scale = min(1, maxEdge / max(extent.width, extent.height))
         let scaled = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
-        return ci.jpegRepresentation(of: scaled, colorSpace: colorSpace, options: [:])
+        return ci.jpegRepresentation(of: scaled, colorSpace: CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB(),
+                                     options: [:])
     }
 }

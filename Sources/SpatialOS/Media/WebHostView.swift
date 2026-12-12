@@ -1,40 +1,127 @@
-import SwiftUI
+import QuartzCore
 import UIKit
 import WebKit
 
-/// Off-screen (but in-window) container that keeps every WKWebView alive and painting.
-/// It sits *underneath* the ARView, so web pages are only ever seen through RealityKit textures.
+/// Hidden host for every live `WKWebView`.
+///
+/// WebKit only paints — and only produces snapshots for — web views that are part of the active, visible
+/// window. A web view parked outside that tree (or inside a SwiftUI view that gets torn down / re-parented)
+/// stops rendering and its texture goes black. So this container lives directly in the app's key
+/// `UIWindow`, at index 0 behind the SwiftUI / ARView layer, with alpha 0.011 (the compositor still draws it,
+/// the eye cannot see it) and touches disabled. Every web view inside keeps its real CSS-pixel size and full
+/// opacity; the container's own scale transform keeps all of them inside the screen so WebKit treats every
+/// tile as exposed.
 @MainActor
 final class WebHostContainer: UIView {
-    static let shared = WebHostContainer(frame: CGRect(x: 0, y: 0, width: 400, height: 800))
+    static let canvas = CGSize(width: 1280, height: 1000)
+    static let shared = WebHostContainer(frame: CGRect(origin: .zero, size: WebHostContainer.canvas))
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .clear
-        isUserInteractionEnabled = false
-        clipsToBounds = false
+        configure()
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configure()
+    }
 
-    func add(_ webView: WKWebView) {
-        webView.frame.origin = .zero
-        webView.alpha = 0.02
+    private func configure() {
+        backgroundColor = .clear
+        isOpaque = false
+        alpha = 0.011
+        isUserInteractionEnabled = false
+        clipsToBounds = false
+        accessibilityElementsHidden = true
+        // Multiply the alpha into each layer instead of flattening the subtree off-screen every frame.
+        layer.allowsGroupOpacity = false
+    }
+
+    /// Puts the container at the very back of the app's key window. Cheap enough to call every pump tick;
+    /// it re-parents only when SwiftUI / scene changes moved the window.
+    func ensureInstalled() {
+        guard let window = Self.hostWindow() else { return }
+        if superview !== window {
+            removeFromSuperview()
+            window.insertSubview(self, at: 0)
+        } else if window.subviews.first !== self {
+            window.sendSubviewToBack(self)
+        }
+        fit(in: window.bounds)
+    }
+
+    private func fit(in bounds: CGRect) {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let scale = min(1, min(bounds.width / Self.canvas.width, bounds.height / Self.canvas.height))
+        if abs(transform.a - scale) > 0.0001 || abs(transform.d - scale) > 0.0001 {
+            transform = CGAffineTransform(scaleX: scale, y: scale)
+        }
+        let target = CGPoint(x: bounds.midX, y: bounds.midY)
+        if center != target { center = target }
+    }
+
+    /// Adds a web view at its real CSS size (fully opaque; the container provides the near-zero alpha).
+    func add(_ webView: WKWebView, size: CGSize) {
+        webView.transform = .identity
+        webView.frame = CGRect(origin: .zero, size: size)
+        webView.alpha = 1
+        webView.isHidden = false
         addSubview(webView)
+        ensureInstalled()
     }
 
     func remove(_ webView: WKWebView) {
         webView.removeFromSuperview()
     }
+
+    private static func hostWindow() -> UIWindow? {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        let scene = scenes.first { $0.activationState == .foregroundActive } ?? scenes.first
+        return scene?.keyWindow ?? scene?.windows.first
+    }
 }
 
-struct WebHostView: UIViewRepresentable {
-    func makeUIView(context: Context) -> WebHostContainer {
-        let host = WebHostContainer.shared
-        host.removeFromSuperview()
-        return host
+/// Independent 30 Hz clock for web capture. It is decoupled from the 120 Hz render / touch display link:
+/// the touch loop never waits for a web frame, and web capture never runs inside a render tick.
+@MainActor
+final class WebFramePump: NSObject {
+    static let shared = WebFramePump()
+
+    private var link: CADisplayLink?
+    private let clients = NSHashTable<WebWindowContent>.weakObjects()
+    private var ticks = 0
+
+    func register(_ content: WebWindowContent) {
+        clients.add(content)
+        WebHostContainer.shared.ensureInstalled()
+        startIfNeeded()
     }
 
-    func updateUIView(_ uiView: WebHostContainer, context: Context) {}
+    func unregister(_ content: WebWindowContent) {
+        clients.remove(content)
+        if clients.allObjects.isEmpty { stop() }
+    }
+
+    private func startIfNeeded() {
+        guard link == nil else { return }
+        let link = CADisplayLink(target: self, selector: #selector(step(_:)))
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 15, maximum: 30, preferred: 30)
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    private func stop() {
+        link?.invalidate()
+        link = nil
+    }
+
+    @objc private func step(_ link: CADisplayLink) {
+        guard UIApplication.shared.applicationState != .background else { return }
+        ticks += 1
+        if ticks % 15 == 1 { WebHostContainer.shared.ensureInstalled() }
+        let now = link.timestamp
+        for content in clients.allObjects { content.pump(now: now) }
+    }
 }

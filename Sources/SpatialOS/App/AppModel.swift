@@ -77,10 +77,18 @@ final class AppModel {
     @ObservationIgnored private var dwellCooldownUntil: CFTimeInterval = 0
     @ObservationIgnored private var occlusionEnabled = true
     @ObservationIgnored private var preVRHandsEnabled = true
-    static let dwellDuration: Float = 1.5
+    @ObservationIgnored private var preVREnvironment: ImmersiveEnvironment?
+    @ObservationIgnored private var preVRImmersion: Float = 0
+    /// Gaze dwell needed to click a control (keyboard keys are faster, see `updateDwell`).
+    static let dwellDuration: Float = 1.2
     @ObservationIgnored private let motionHead = MotionHeadTracker()
     @ObservationIgnored private let thermal = ThermalGovernor.shared
-    @ObservationIgnored private var arPausedForImmersion = false
+    /// ARKit (camera + LiDAR) is switched off: inside the VR headset, or in a fully immersive world.
+    /// The head pose then comes from the gyroscope.
+    @ObservationIgnored private var arSuspended = false
+    /// Gyroscope-driven camera for the phone's own view while ARKit is suspended (non-AR render mode).
+    @ObservationIgnored private let primaryCamera = PerspectiveCamera()
+    @ObservationIgnored private let primaryCameraAnchor = AnchorEntity(world: .zero)
     @ObservationIgnored private var windowAnchors: [UUID: UUID] = [:]   // anchor id → window id
     @ObservationIgnored private var lastPanelHit: PanelHit?
     @ObservationIgnored private var lastWindowHit: WindowHit?
@@ -89,6 +97,7 @@ final class AppModel {
     @ObservationIgnored private var cachedControlCenterTime: CFTimeInterval = 0
     @ObservationIgnored private var keyboardHighlight: String?
     @ObservationIgnored private var twoHandWindowID: UUID?
+    @ObservationIgnored private var pinchWindowID: UUID?
 
     var handCursor: CGPoint? { hands.cursor }
 
@@ -158,9 +167,22 @@ final class AppModel {
             if self.trackpadTarget == .pc { self.trackpadTarget = self.glassesActive ? .spatial : nil }
         }
 
-        windows.onRequestKeyboard = { [weak self] window in self?.presentKeyboard(for: window) }
+        windows.onRequestKeyboard = { [weak self] window in self?.toggleKeyboard(for: window) }
         windows.onRequestTrackpad = { [weak self] _ in self?.trackpadTarget = .pc }
         windows.onWindowsChanged = { [weak self] in self?.scheduleLayoutSave() }
+        // Tapping a text field inside a page opens the 3D keyboard under that window; tapping elsewhere
+        // in the same page closes it again. Nothing else opens it except the keyboard buttons.
+        windows.onWebTextFieldTap = { [weak self] window, editable in
+            guard let self, let web = window.content as? WebWindowContent else { return }
+            if editable {
+                if !self.textInput.isTypingIntoPage(web) {
+                    self.textInput.present(.webPage(web), title: web.title)
+                    self.haptics.play(.tap)
+                }
+            } else if self.textInput.isTypingIntoPage(web) {
+                self.textInput.dismiss()
+            }
+        }
 
         assistant.captureRoom = { [weak self] in
             guard let self else { return nil }
@@ -202,12 +224,16 @@ final class AppModel {
 
         windows.onWindowSettled = { [weak self] window in self?.reanchor(window) }
         windows.onWindowRemoved = { [weak self] window in
-            guard let self, let anchor = window.anchorIdentifier else { return }
+            guard let self else { return }
+            // The keyboard never outlives the window it types into.
+            if let web = self.textInput.webContent, web === window.content { self.textInput.dismiss() }
+            if self.textInput.isTargetingPC, window.kind == .mirror { self.textInput.dismiss() }
+            guard let anchor = window.anchorIdentifier else { return }
             self.ar.removeAnchor(anchor)
             self.windowAnchors[anchor] = nil
         }
         ar.onWindowAnchorsUpdated = { [weak self] updates in
-            guard let self, !self.trackingFrozen else { return }
+            guard let self, !self.trackingFrozen, !self.arSuspended else { return }
             for (anchorID, transform) in updates {
                 guard let windowID = self.windowAnchors[anchorID], let w = self.windows.window(windowID),
                       self.windows.activeWindowID != windowID else { continue }
@@ -236,6 +262,12 @@ final class AppModel {
         let anchor = AnchorEntity(world: .zero)
         anchor.addChild(primaryBinding.root)
         view.scene.addAnchor(anchor)
+        primaryCamera.camera.fieldOfViewInDegrees = 62
+        primaryCamera.camera.near = 0.05
+        primaryCamera.camera.far = 80
+        primaryCameraAnchor.addChild(primaryCamera)
+        primaryCameraAnchor.isEnabled = false
+        view.scene.addAnchor(primaryCameraAnchor)
         applyDebugOptions()
         cameraControl.install(on: view)
         startIfNeeded()
@@ -276,15 +308,16 @@ final class AppModel {
 
     var currentViewer: ViewerPose {
         if glassesActive { return glassesViewer }
-        if arPausedForImmersion { return ViewerPose(transform: motionHead.pose) }
+        if arSuspended { return ViewerPose(transform: motionHead.pose) }
         return ViewerPose(transform: ar.cameraTransform)
     }
 
     // MARK: Anchors, tracking freeze, power
 
-    /// Locks a window to the real room with an ARAnchor (replaced whenever the window settles).
+    /// Locks a window to the real room with an ARAnchor (replaced whenever the window settles); ARKit keeps
+    /// refining it from the LiDAR map.
     private func reanchor(_ window: SpatialWindow) {
-        guard !vrActive, !glassesActive, !arPausedForImmersion else { return }
+        guard !vrActive, !glassesActive, !arSuspended else { return }
         if let old = window.anchorIdentifier {
             ar.removeAnchor(old)
             windowAnchors[old] = nil
@@ -296,28 +329,49 @@ final class AppModel {
     }
 
     /// ARKit .limited / .relocalizing → hold every window exactly where it is (no anchor corrections,
-    /// no dragging) until tracking is normal again.
+    /// no dragging, no pose integration) until tracking is normal again.
     private func updateTrackingFreeze() {
-        let frozen = ar.hasHadNormalTracking && !ar.trackingNormal && !vrActive && !glassesActive && !arPausedForImmersion
+        let frozen = ar.hasHadNormalTracking && !ar.trackingNormal && !vrActive && !glassesActive && !arSuspended
         if frozen != trackingFrozen {
             trackingFrozen = frozen
             windows.isFrozen = frozen
         }
     }
 
-    /// Fully immersive worlds / VR do not need the camera or LiDAR: pause ARKit and track the head with
-    /// the gyroscope (≈45 % less heat), resume when immersion drops.
+    /// The VR headset and fully immersive worlds do not need the camera or LiDAR: pause ARKit and track the
+    /// head with the gyroscope (much less heat), resume when leaving VR / when immersion drops.
     private func updatePowerPolicy() {
-        let full = environments.current != nil && environments.immersion >= 0.95
-        if full, !arPausedForImmersion, !glassesActive, ar.hasHadNormalTracking {
-            arPausedForImmersion = true
+        let worldFull = environments.current != nil && environments.immersion >= 0.95
+        let worldHold = arSuspended && environments.current != nil && environments.immersion >= 0.88
+        let immersedWorld = (worldFull || worldHold) && ar.hasHadNormalTracking
+        let wantSuspended = !glassesActive && (vrActive || immersedWorld)
+        if wantSuspended && !arSuspended {
+            arSuspended = true
             motionHead.start(from: ar.cameraTransform)
             ar.pause()
             hands.reset()
-        } else if arPausedForImmersion, !full && environments.immersion < 0.88 || environments.current == nil {
-            arPausedForImmersion = false
+            setPrimaryViewGyroscopic(true)
+        } else if !wantSuspended && arSuspended {
+            arSuspended = false
             motionHead.stop()
-            Task { await ar.start(restoringSavedMap: false) }
+            setPrimaryViewGyroscopic(false)
+            if !glassesActive { Task { await ar.start(restoringSavedMap: false) } }
+        }
+    }
+
+    /// While ARKit is off the phone's own view cannot follow the frozen AR camera, so it renders the scene
+    /// in non-AR mode through `primaryCamera`, which `tick` drives with the gyroscope pose.
+    private func setPrimaryViewGyroscopic(_ enabled: Bool) {
+        guard let view = arView else { return }
+        if enabled {
+            primaryCamera.transform = Transform(matrix: motionHead.pose)
+            primaryCameraAnchor.isEnabled = true
+            view.cameraMode = .nonAR
+            view.environment.background = .color(.black)
+        } else {
+            view.cameraMode = .ar
+            view.environment.background = .cameraFeed()
+            primaryCameraAnchor.isEnabled = false
         }
     }
 
@@ -338,7 +392,7 @@ final class AppModel {
         }
     }
 
-    // MARK: Frame tick (120 Hz)
+    // MARK: Frame tick (120 Hz) — render, touch, gaze; web capture runs on its own 30 Hz clock
 
     private func tick(_ link: CADisplayLink) {
         let now = link.timestamp
@@ -352,14 +406,15 @@ final class AppModel {
             fpsWindowStart = now
         }
 
+        driver.setMaximumFramesPerSecond(thermal.maxFramesPerSecond)
+        updateTrackingFreeze()
+        updatePowerPolicy()
         let viewer = currentViewer
+        if arSuspended { primaryCamera.transform = Transform(matrix: viewer.transform) }
         let target = RoomLighting(intensityLumens: ar.ambientIntensity, kelvin: ar.colorTemperature)
         let k = smoothingFactor(rate: 2, dt: dt)
         smoothedLighting = RoomLighting(ambient: lerp(smoothedLighting.ambient, target.ambient, k),
                                         warmth: lerp(smoothedLighting.warmth, target.warmth, k))
-        driver.setMaximumFramesPerSecond(thermal.maxFramesPerSecond)
-        updateTrackingFreeze()
-        updatePowerPolicy()
         // Worlds tint the window glass with their own ambient light.
         let world = environments.lightingInfluence
         let lighting = RoomLighting(ambient: lerp(smoothedLighting.ambient, world.ambient, world.weight),
@@ -378,11 +433,13 @@ final class AppModel {
         lastPanelHit = panelWins ? panelHit : nil
         for p in panels.all { p.hoverGlow += (((panelWins && panelHit?.panel === p) ? 1 : 0) - p.hoverGlow) * 0.2 }
         keyboardHighlight = (panelWins && panelHit?.panel === panels.keyboard) ? panelHit?.button?.id : nil
+        panels.dockHighlight = (panelWins && panelHit?.panel === panels.dock) ? panelHit?.button?.id : nil
         let dwell = updateDwell(dt: dt, now: now, panelHit: panelWins ? panelHit : nil, windowHit: windowHit)
 
         windows.tick(dt: dt, now: now, viewer: viewer, gazeRay: ray, lighting: lighting,
                      panels: panels.all, environment: envState, dwell: dwell,
-                     reticleScale: vrActive ? 1.5 : 1, reticleOverride: panelWins ? panelHit?.point : nil)
+                     reticleScale: vrActive ? 1.5 : 1, reticleOverride: panelWins ? panelHit?.point : nil,
+                     reticleFallbackDistance: vrActive ? 1.6 : nil)
         if vrActive { vr.setViewer(viewer) }
     }
 
@@ -395,6 +452,13 @@ final class AppModel {
     /// Dwell click: always in VR; elsewhere only as the automatic fallback while no hand is visible.
     private var dwellEnabled: Bool {
         vrActive || (dwellFallback && hands.isEnabled && !hands.handVisible && !glassesActive)
+    }
+
+    /// Window the 3D keyboard docks under (the page / mirror it types into), if any.
+    private var keyboardWindow: SpatialWindow? {
+        if let web = textInput.webContent { return windows.window(containing: web) }
+        if textInput.isTargetingPC { return windows.windows.first { $0.kind == .mirror } }
+        return nil
     }
 
     private func panelState(now: CFTimeInterval) -> PanelContentState {
@@ -411,11 +475,13 @@ final class AppModel {
 
         panels.wantsKeyboard = textInput.isVisible
         var keyboard: KeyboardArtworkState?
+        var placement: KeyboardPlacement?
         if textInput.isVisible {
             keyboard = KeyboardArtworkState(
                 kind: textInput.kind, shift: textInput.shift, highlight: keyboardHighlight,
                 title: textInput.title, draft: textInput.draft, returnLabel: textInput.returnLabel,
                 listening: textInput.isDictating)
+            placement = keyboardWindow.map { KeyboardPlacement.below($0) }
         }
         return PanelContentState(
             controlCenter: cc,
@@ -423,7 +489,8 @@ final class AppModel {
             answer: answer,
             controlCenterEnabled: vrActive || glassesActive,
             keyboard: keyboard,
-            launcher: panels.wantsLauncher ? appLauncher.artworkState : nil)
+            launcher: panels.wantsLauncher ? appLauncher.artworkState : nil,
+            keyboardPlacement: placement)
     }
 
     private func buildControlCenterState() -> ControlCenterState {
@@ -447,7 +514,8 @@ final class AppModel {
         return f
     }()
 
-    /// Gaze-dwell click: stare at a button for 1.2 s and it fires (glass click + haptic).
+    /// Gaze-dwell click: stare at a button for 1.2 s and it fires (glass click + haptic). Entering a new
+    /// target gives a light haptic tick so the reticle "reacts" before the ring fills.
     private func updateDwell(dt: Float, now: CFTimeInterval, panelHit: PanelHit?, windowHit: WindowHit?) -> Float {
         guard dwellEnabled else {
             dwellTarget = nil
@@ -463,6 +531,7 @@ final class AppModel {
         if key != dwellTarget {
             dwellTarget = key
             dwellElapsed = 0
+            if key != nil, vrActive { haptics.play(.gazeFocus) }
         }
         guard key != nil, now >= dwellCooldownUntil else { return 0 }
         // Keyboard keys fire faster (0.7 s) than other controls (1.2 s).
@@ -504,6 +573,8 @@ final class AppModel {
             panels.hideAnswer()
             assistant.stopSpeaking()
         case ("dock", "apps"): toggleLauncher()
+        case ("dock", "control"): toggleControlCenter()
+        case ("dock", "exit"): exitVR()
         case ("dock", "ipd"):
             if panels.calibration.opacity > 0.3 { panels.hideCalibration() } else { panels.showCalibration(until: CACurrentMediaTime() + 30) }
         case ("dock", _) where button.hasPrefix("open:"):
@@ -529,23 +600,37 @@ final class AppModel {
         view.environment.sceneUnderstanding.options = want ? [.occlusion, .receivesLighting] : [.receivesLighting]
     }
 
+    /// Phone-in-headset mode. The camera and LiDAR are switched off (gyroscope head tracking, a 360° world as
+    /// the backdrop), the phone's own AR view stops drawing the scene, and both eyes get an "Exit VR" button;
+    /// a two-finger tap, the dock's Exit item or the control center's power button also leave.
     func enterVR() {
         guard !vrActive, !glassesActive else { return }
         preVRHandsEnabled = hands.isEnabled
         hands.isEnabled = false
+        preVREnvironment = environments.current
+        preVRImmersion = environments.immersionTarget
         orientationMask = .landscapeRight
         VRModeController.requestOrientation(landscape: true)
+
+        vrActive = true
+        updatePowerPolicy()                          // ARKit off → gyroscope head pose from here on
         let controller = vr.start()
         controller.onBindingsChanged = { [weak self] bindings in
             self?.windows.bindings = bindings
         }
-        controller.updateViewer(ViewerPose(transform: ar.cameraTransform))
-        vrActive = true
+        controller.onExitRequested = { [weak self] in self?.exitVR() }
+        controller.updateViewer(currentViewer)
+        primaryBinding.root.isEnabled = false        // the hidden phone view renders nothing while in VR
+
+        if environments.current == nil { environments.select(.imax) }
+        environments.setImmersion(1)
+
         UIApplication.shared.isIdleTimerDisabled = true
         panels.showCalibration(until: CACurrentMediaTime() + 14)
         windows.arrangeInArc(viewer: currentViewer)
         cameraControl.install(on: controller.view)
-        announce("VR mode — adjust IPD, then look at buttons to click")
+        haptics.play(.windowOpen)
+        announce("VR — look down for the dock · two-finger tap or Exit VR to leave")
     }
 
     func exitVR() {
@@ -553,24 +638,36 @@ final class AppModel {
         vrActive = false
         vr.stop()
         windows.bindings = [primaryBinding]
+        primaryBinding.root.isEnabled = true
         orientationMask = .portrait
         VRModeController.requestOrientation(landscape: false)
         hands.isEnabled = preVRHandsEnabled
         UIApplication.shared.isIdleTimerDisabled = glassesActive
         panels.hideCalibration()
+        panels.controlCenterPinned = false
         dwellTarget = nil
+
+        // Back to the world (or the real room) the user had before putting the headset on.
+        if let previous = preVREnvironment {
+            environments.select(previous)
+            environments.setImmersion(preVRImmersion)
+        } else {
+            environments.select(nil)
+        }
+        updatePowerPolicy()                          // camera + LiDAR back on unless a world is still full
+        haptics.play(.snap)
         announce("VR mode off")
     }
 
-    /// Ray used for hover focus. Priority: glasses cursor → hand → eye gaze → device centre.
+    /// Ray used for hover focus. Priority: glasses cursor → hand → eye gaze → device centre (VR head gaze).
     private func hoverRay(viewer: ViewerPose, dt: Float) -> Ray {
         if glassesActive, let ray = glasses.controller?.ray(throughNormalized: glassesCursor) {
             return ray
         }
-        if hands.handVisible, let c = hands.cursor, let ray = ray(through: c) {
+        if !vrActive, hands.handVisible, let c = hands.cursor, let ray = ray(through: c) {
             return ray
         }
-        if gazeEnabled, !vrActive, let sample = ar.gazeSample,
+        if gazeEnabled, !vrActive, !arSuspended, let sample = ar.gazeSample,
            ProcessInfo.processInfo.systemUptime - sample.timestamp < 0.3 {
             let k = smoothingFactor(rate: 9, dt: dt)
             if let previous = smoothedGaze {
@@ -591,7 +688,7 @@ final class AppModel {
         return Ray(origin: r.origin, direction: r.direction)
     }
 
-    // MARK: Pointer input (touch + air pinch)
+    // MARK: Pointer input (touch + air pinch) — 3D raycast → window / panel / page
 
     func pointerBegan(screenPoint: CGPoint) {
         guard let r = ray(through: screenPoint) else { return }
@@ -615,18 +712,33 @@ final class AppModel {
         scheduleLayoutSave()
     }
 
+    /// Two-finger pinch starts: scale the window under the fingers (fallback: gaze / focused window).
+    func pinchBegan(screenPoint: CGPoint) {
+        if let r = ray(through: screenPoint), let hit = windows.nearestHit(r) {
+            pinchWindowID = hit.windowID
+            windows.focus(hit.windowID)
+        } else {
+            pinchWindowID = windows.gazeWindowID ?? windows.focusedID
+        }
+        haptics.play(.pinchDown)
+    }
+
     func touchPinch(delta: CGFloat) {
-        guard let id = windows.gazeWindowID ?? windows.focusedID else { return }
-        windows.scale(id, by: Float(delta), haptic: false)
+        guard let id = pinchWindowID ?? windows.gazeWindowID ?? windows.focusedID else { return }
+        windows.scale(id, by: Float(delta.clamped(to: 0.8...1.25)), haptic: false)
     }
 
-    func touchPush(delta: CGFloat) {
-        guard let id = windows.gazeWindowID ?? windows.focusedID else { return }
-        windows.nudgeDistance(id, by: Float(delta) * 0.004, viewer: currentViewer, haptic: false)
+    func pinchEnded() {
+        guard let id = pinchWindowID else { return }
+        pinchWindowID = nil
+        haptics.play(.snap)
+        if let w = windows.window(id) { windows.onWindowSettled?(w) }
+        scheduleLayoutSave()
     }
 
+    /// Double-tap on a window's grab pill toggles the curved cinema screen (taps on the page stay page taps).
     func touchDoubleTap(screenPoint: CGPoint) {
-        guard let r = ray(through: screenPoint), let hit = windows.nearestHit(r) else { return }
+        guard let r = ray(through: screenPoint), let hit = windows.nearestHit(r), hit.region == .grab else { return }
         windows.toggleCinema(hit.windowID, viewer: currentViewer)
     }
 
@@ -648,7 +760,7 @@ final class AppModel {
 
     func finishScanning(code: String?) {
         showQRScanner = false
-        if !glassesActive { Task { await ar.start(restoringSavedMap: false) } }
+        if !glassesActive && !arSuspended { Task { await ar.start(restoringSavedMap: false) } }
         guard let code else { return }
         if !mirror.connect(qrPayload: code) {
             haptics.play(.error)
@@ -700,21 +812,39 @@ final class AppModel {
         }
     }
 
-    // MARK: Keyboard
+    // MARK: Keyboard (hidden by default)
 
-    /// Opens the curved 3D glass keyboard for the given window (focused window by default).
+    /// Opens the 3D glass keyboard docked under `window` (focused window by default).
     func presentKeyboard(for window: SpatialWindow?) {
-        guard let window = window ?? windows.focusedWindow else { return }
+        guard let window = window ?? windows.focusedWindow else {
+            announce("Open an app first, then tap a text field")
+            return
+        }
         if window.content is MirrorWindowContent {
             textInput.present(.pc(mirror), title: "PC")
         } else if let web = window.content as? WebWindowContent {
             textInput.present(.webPage(web), title: web.title)
         }
+        haptics.play(.tap)
+    }
+
+    /// Keyboard buttons (window capsule, dock): open for that window, or close if it is already open there.
+    func toggleKeyboard(for window: SpatialWindow? = nil) {
+        let target = window ?? windows.focusedWindow
+        if textInput.isVisible, target == nil || keyboardWindow === target {
+            textInput.dismiss()
+            haptics.play(.snap)
+            return
+        }
+        presentKeyboard(for: target)
     }
 
     /// Keyboard that collects a URL / search query for the focused browser window.
     func presentAddressKeyboard() {
-        guard let web = focusedWebContent else { return }
+        guard let web = focusedWebContent else {
+            announce("Open a web app first")
+            return
+        }
         textInput.present(.webAddress(web), title: "Address")
     }
 
@@ -754,6 +884,12 @@ final class AppModel {
 
     var focusedWebContent: WebWindowContent? {
         windows.focusedWindow?.content as? WebWindowContent
+    }
+
+    /// Service shown in the focused window (dock / library highlight).
+    var focusedService: WebService? {
+        guard let w = windows.focusedWindow, case .web(let service) = w.kind else { return nil }
+        return service
     }
 
     // MARK: Trackpad
@@ -867,6 +1003,7 @@ final class AppModel {
         hands.isEnabled = false
         glassesCursor = CGPoint(x: 0.5, y: 0.5)
         trackpadTarget = mirror.isActive ? .pc : .spatial
+        updatePowerPolicy()                          // releases the gyroscope pose if a world had paused ARKit
         ar.pause()                                   // glasses view is virtual-only: stop camera + SLAM
         let screen = UIScreen.main
         savedBrightness = screen.brightness
@@ -879,13 +1016,14 @@ final class AppModel {
 
     private func exitGlassesMode() {
         glassesActive = false
-        windows.bindings = [primaryBinding]
-        hands.isEnabled = true
+        windows.bindings = vrActive ? (vr.controller?.bindings ?? [primaryBinding]) : [primaryBinding]
+        hands.isEnabled = !vrActive
         trackpadTarget = nil
         if let b = savedBrightness { UIScreen.main.brightness = b }
         savedBrightness = nil
-        UIApplication.shared.isIdleTimerDisabled = false
-        Task { await ar.start(restoringSavedMap: false) }
+        UIApplication.shared.isIdleTimerDisabled = vrActive
+        updatePowerPolicy()
+        if !arSuspended { Task { await ar.start(restoringSavedMap: false) } }
         announce("Glasses disconnected")
     }
 

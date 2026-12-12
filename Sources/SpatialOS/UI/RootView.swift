@@ -5,12 +5,9 @@ struct RootView: View {
 
     var body: some View {
         @Bindable var model = model
+        // Live web pages are hosted by `WebHostContainer` directly inside the key UIWindow (behind this
+        // view hierarchy) and sampled into RealityKit textures by `WebFramePump`.
         ZStack {
-            // Web pages render here (hidden underneath) and are sampled into RealityKit textures.
-            WebHostView()
-                .frame(width: 400, height: 800)
-                .allowsHitTesting(false)
-
             SpatialRenderView(model: model)
                 .ignoresSafeArea()
                 .opacity(model.glassesActive || model.vrActive ? 0.01 : 1)

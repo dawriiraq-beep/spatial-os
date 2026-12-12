@@ -66,6 +66,20 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 - [x] Pro AR: `.personSegmentationWithDepth` + `.sceneDepth`, LiDAR occlusion, light estimation + environment texturing
 - [x] Thermal & battery: `ThermalGovernor` (fps, web snapshot rate / resolution, particles), ARKit + camera + LiDAR paused when fully immersed (gyroscope head tracking), LiDAR mesh frozen after the first scan and woken by >0.5 m movement
 
+## Phase 10 — Live web rendering, glass dock, VR exit & roll-free stereo, docked keyboard, direct touch
+- [x] Black web windows fixed: `WebHostContainer` lives in the key `UIWindow` at index 0 behind the ARView (alpha 0.011, touches off, group opacity off, scale-to-fit transform so every tile is exposed); each `WKWebView` at its real CSS size and full opacity (the old 0.02 per-view alpha leaked into every capture)
+- [x] `WebFramePump`: own 30 Hz `CADisplayLink`, decoupled from the 120 Hz render / touch loop; `takeSnapshot` (`afterScreenUpdates = true`, out-of-process) for pages, render-server `drawHierarchy` only while hardware video plays
+- [x] `TextureUploadWorker`: scaling, GPU upload and average-colour readback on a background queue with its own `CIContext` / command queue; `DrawableQueue` drawable presented back on the main actor (kept instead of `replace(withImage:)`, which re-creates and uploads a texture synchronously on the main thread)
+- [x] Web apps with full HTTPS URLs and matching Safari 18 User-Agents: YouTube, Instagram, TikTok, X, Google Maps, Messenger, WhatsApp Web, ChatGPT, Browser (Maps / Messenger promoted to first-class services)
+- [x] Floating visionOS glass dock: one centred capsule ≤ 340 pt, 28 pt corners, `.ultraThinMaterial`, 0.5 pt specular rim, soft shadow, six SF Symbol glyphs (glass gradient, glow when active) — no clipping; app library card + "more" menu for everything else; slim side depth bar
+- [x] VR: "Exit VR" capsule centred at the top of both eyes, two-finger tap to exit, dock "Exit VR" item; roll-free camera (`levelCameraRotation`) so windows / keyboard stay upright with horizontal eye offsets
+- [x] VR: 1.2 s gaze dwell with hover haptic, reticle always visible; 25° look-down mini glass dock (capsule panel), 40° adds the control center under it
+- [x] 3D keyboard hidden by default; opens on a text-field tap inside a page (click JS reports editability) or a keyboard button, closes from a header ✕ / tapping elsewhere / closing the window; docked under the window (top edge 0.12 m below the control capsule), level, tilted 15° toward the user, spring-followed
+- [x] Direct touch: raycast → page CSS point via `visualViewport`; coalesced scrolling (native `UIScrollView` offset for documents, one in-flight JS call for inner scrollers) with fling momentum; pointer drag forwarding for Maps / canvases; editing via `execCommand`
+- [x] Moving only by the grab pill (damped spring `springStep`), corner resize, pinch scales the window under the fingers, two-finger push removed (conflicted with pinch)
+- [x] Extruded 3D glass slab behind every flat window (`GlassSlabMesh`, clear-coated PBR glass, matching rounded silhouette)
+- [x] ARKit camera + LiDAR off in VR and fully immersive worlds: gyroscope head pose (device-frame delta mapped to ARKit camera axes, magnetometer-corrected heading), phone view switches to a non-AR gyroscope camera; tracking freeze also halts pose integration
+
 ## Verification status
 
 | Check | Result |
@@ -75,6 +89,7 @@ Companion: Rust PC host (`pc-host/`) for H.265 screen mirroring.
 | Rust final link on this build box | not possible here (X11 dev libs `libxdo`/`libxcb-shm`/`libxcb-randr` absent); CI `build-host.yml` installs them |
 | Phase 1–6 Swift files: `swiftc -parse` + `MirrorProtocol.swift` Swift 6 compile (done once, before the no-Swift-on-Linux rule) | pass |
 | Phase 7–8 Swift / Metal files | manual review only (Swift toolchains are forbidden on this server); first compile = `build-ipa.yml` on macOS |
+| Phase 10 Swift / Metal files | manual review (Swift 6 isolation, `@Sendable` boxes for cross-queue frames, imports) + bracket-balance check; compiled by `build-ipa.yml` |
 | Swift files importing ARKit / RealityKit / Metal / VideoToolbox / Vision / SwiftUI | **not compiled** (no Xcode/macOS here); first full compile happens in the `build-ipa.yml` job |
 | `project.yml` / workflows YAML parse | pass |
 | Concurrency audit (manual): `@MainActor` isolation for all UI/AR/RealityKit types, `@Sendable` system callbacks, `@unchecked Sendable` only for lock/queue-confined `MirrorClient`, `HEVCDecoder`, `FrameMailbox`, `PixelBufferBox`, `UncheckedBox` | done |

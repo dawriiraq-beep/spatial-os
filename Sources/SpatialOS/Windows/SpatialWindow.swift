@@ -1,78 +1,107 @@
 import Foundation
 import simd
 
+/// Embedded web apps. Raw values are persisted in the saved layout — never rename them.
+/// Case order is the order shown in the app library.
 enum WebService: String, Codable, CaseIterable, Sendable, Identifiable {
-    case youtube, tiktok, instagram, x, browser, chatgpt, whatsapp
+    case youtube, instagram, tiktok, x, maps, messenger, whatsapp, chatgpt, browser
 
     var id: String { rawValue }
 
     var title: String {
         switch self {
         case .youtube: return "YouTube"
-        case .tiktok: return "TikTok"
         case .instagram: return "Instagram"
+        case .tiktok: return "TikTok"
         case .x: return "X"
-        case .browser: return "Browser"
-        case .chatgpt: return "ChatGPT"
+        case .maps: return "Maps"
+        case .messenger: return "Messenger"
         case .whatsapp: return "WhatsApp"
+        case .chatgpt: return "ChatGPT"
+        case .browser: return "Browser"
         }
     }
 
     var symbol: String {
         switch self {
         case .youtube: return "play.rectangle.fill"
+        case .instagram: return "camera.fill"
         case .tiktok: return "music.note"
-        case .instagram: return "camera.circle.fill"
         case .x: return "at"
-        case .browser: return "safari.fill"
+        case .maps: return "map.fill"
+        case .messenger: return "bubble.left.and.bubble.right.fill"
+        case .whatsapp: return "phone.bubble.left.fill"
         case .chatgpt: return "sparkles"
-        case .whatsapp: return "message.fill"
+        case .browser: return "safari.fill"
         }
     }
 
+    /// Full HTTPS entry point of each web app.
     var homeURL: URL {
+        let string: String
         switch self {
-        case .youtube: return URL(string: "https://www.youtube.com")!
-        case .tiktok: return URL(string: "https://www.tiktok.com")!
-        case .instagram: return URL(string: "https://www.instagram.com")!
-        case .x: return URL(string: "https://x.com")!
-        case .browser: return URL(string: "https://www.google.com")!
-        case .chatgpt: return URL(string: "https://chatgpt.com")!
-        case .whatsapp: return URL(string: "https://web.whatsapp.com")!
+        case .youtube: string = "https://www.youtube.com/"
+        case .instagram: string = "https://www.instagram.com/"
+        case .tiktok: string = "https://www.tiktok.com/foryou"
+        case .x: string = "https://x.com/home"
+        case .maps: string = "https://www.google.com/maps/"
+        case .messenger: string = "https://www.messenger.com/"
+        case .whatsapp: string = "https://web.whatsapp.com/"
+        case .chatgpt: string = "https://chatgpt.com/"
+        case .browser: string = "https://www.google.com/"
         }
+        return URL(string: string) ?? URL(fileURLWithPath: "/")
     }
 
     /// CSS-pixel viewport the page is laid out in.
     var viewport: CGSize {
         switch self {
         case .youtube, .browser: return CGSize(width: 1280, height: 720)
-        case .chatgpt, .whatsapp: return CGSize(width: 1100, height: 760)
+        case .maps: return CGSize(width: 1280, height: 800)
+        case .chatgpt, .whatsapp, .messenger: return CGSize(width: 1100, height: 760)
         case .tiktok, .instagram: return CGSize(width: 540, height: 960)
         case .x: return CGSize(width: 640, height: 960)
         }
     }
 
+    /// Desktop layout for apps that block or degrade mobile Safari (WhatsApp Web, Messenger, ChatGPT,
+    /// Maps, TikTok's app-install wall); mobile layout for the portrait feeds (Instagram, X).
     var prefersDesktop: Bool {
         switch self {
-        case .youtube, .browser, .chatgpt, .whatsapp: return true
-        case .tiktok, .instagram, .x: return false
+        case .youtube, .browser, .chatgpt, .whatsapp, .messenger, .maps, .tiktok: return true
+        case .instagram, .x: return false
         }
     }
 
-    /// Desktop Safari or iPhone Safari identity, chosen per service (WhatsApp Web / ChatGPT need desktop).
+    /// Current Safari identity matching the layout (desktop macOS Safari or iPhone Safari, iOS 18).
     var userAgent: String {
         if prefersDesktop {
-            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+            return "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15"
         }
-        return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"
+        return "Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Mobile/15E148 Safari/604.1"
     }
 
     /// Default panel width in meters.
     var defaultWidth: Float {
         switch self {
-        case .youtube, .browser: return 0.96
-        case .chatgpt, .whatsapp: return 0.92
+        case .youtube, .browser, .maps: return 0.96
+        case .chatgpt, .whatsapp, .messenger: return 0.92
         case .tiktok, .instagram, .x: return 0.52
+        }
+    }
+
+    /// Brand tint (sRGB 0…1) used sparingly for glass icon highlights.
+    var tint: SIMD3<Double> {
+        switch self {
+        case .youtube: return SIMD3(1.0, 0.22, 0.22)
+        case .instagram: return SIMD3(0.93, 0.33, 0.62)
+        case .tiktok: return SIMD3(0.25, 0.92, 0.92)
+        case .x: return SIMD3(0.85, 0.87, 0.92)
+        case .maps: return SIMD3(0.30, 0.80, 0.45)
+        case .messenger: return SIMD3(0.45, 0.45, 1.0)
+        case .whatsapp: return SIMD3(0.25, 0.85, 0.45)
+        case .chatgpt: return SIMD3(0.35, 0.85, 0.70)
+        case .browser: return SIMD3(0.35, 0.65, 1.0)
         }
     }
 }
@@ -110,6 +139,7 @@ enum WindowControl: String, Sendable, CaseIterable, Hashable {
 
 enum HitRegion: Sendable, Equatable {
     case content
+    /// Small corner handle (drag to resize). The rest of the glass forwards touches to the page.
     case bezel
     /// Wide white grab pill under the control capsule (drag handle).
     case grab
@@ -232,10 +262,11 @@ final class SpatialWindow: Identifiable {
 
         var best: WindowHit?
         if let h = geometry.intersect(origin: localOrigin, direction: localDir) {
-            let bezelFraction: Float = 0.05      // generous invisible edge handle
+            // Only the very corners are a resize handle; every other point of the glass is direct touch.
+            let cornerFraction: Float = 0.06
             let edgeU = min(h.u, 1 - h.u) * geometry.aspect
             let edgeV = min(h.v, 1 - h.v)
-            let region: HitRegion = min(edgeU, edgeV) < bezelFraction ? .bezel : .content
+            let region: HitRegion = (!geometry.isCurved && edgeU < cornerFraction && edgeV < cornerFraction) ? .bezel : .content
             best = WindowHit(windowID: id, distance: h.t, point: ray.point(at: h.t), u: h.u, v: h.v, region: region)
         }
 

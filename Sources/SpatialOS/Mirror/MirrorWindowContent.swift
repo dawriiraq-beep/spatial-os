@@ -47,7 +47,8 @@ final class MirrorWindowContent: WindowContent {
     }
 
     func tick(now: CFTimeInterval, isFocused: Bool) {
-        if let frame = mailbox.take() {
+        // Upload happens on the background worker; leave the newest frame in the mailbox until it is free.
+        if !texture.isUploading, let frame = mailbox.take() {
             texture.present(pixelBuffer: frame.buffer)
             framesShown &+= 1
             fpsWindowFrames &+= 1

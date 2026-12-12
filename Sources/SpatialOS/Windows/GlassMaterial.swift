@@ -2,6 +2,7 @@ import CoreGraphics
 import Metal
 import RealityKit
 import simd
+import UIKit
 
 enum GlassMaterialError: Error {
     case shaderLibraryUnavailable
@@ -54,14 +55,30 @@ enum GlassMaterial {
     }
 
     /// Frosted floating panel (VR control center, answer card). `opacity` fades the whole panel.
-    static func makePanel(texture: TextureResource, aspect: Float) throws -> CustomMaterial {
+    static func makePanel(texture: TextureResource, aspect: Float, cornerRadius: Float = 0) throws -> CustomMaterial {
         var material = try make(texture: texture, aspect: aspect, barMode: true)
-        material.custom.value = panelParameters(glow: 0, opacity: 0, aspect: aspect)
+        material.custom.value = panelParameters(glow: 0, opacity: 0, aspect: aspect, cornerRadius: cornerRadius)
         return material
     }
 
-    static func panelParameters(glow: Float, opacity: Float, aspect: Float) -> SIMD4<Float> {
-        SIMD4<Float>(glow, opacity, 0, 100 + aspect)
+    /// `cornerRadius` is in panel-height units (0 = default 0.06, 0.5 = capsule).
+    static func panelParameters(glow: Float, opacity: Float, aspect: Float, cornerRadius: Float = 0) -> SIMD4<Float> {
+        SIMD4<Float>(glow, opacity, cornerRadius, 100 + aspect)
+    }
+
+    /// Clear, low-roughness glass for the extruded window slab: clear-coated, slightly metallic so the
+    /// edges pick up the room's environment probes, mostly transparent.
+    static func makeSlab() -> PhysicallyBasedMaterial {
+        var material = PhysicallyBasedMaterial()
+        material.baseColor = .init(tint: UIColor(red: 0.80, green: 0.88, blue: 0.97, alpha: 1))
+        material.roughness = 0.06
+        material.metallic = 0.6
+        material.specular = 1.0
+        material.clearcoat = 1.0
+        material.clearcoatRoughness = 0.04
+        material.blending = .transparent(opacity: 0.45)
+        material.faceCulling = .none
+        return material
     }
 
     static func makeEnvironment() throws -> CustomMaterial {

@@ -86,6 +86,41 @@ func smoothDamp(_ current: SIMD3<Float>, _ target: SIMD3<Float>, velocity: inout
     return target + (change + temp) * decay
 }
 
+/// Damped spring (stiffness from `frequency` in Hz, `dampingRatio` < 1 gives a soft elastic settle).
+/// Semi-implicit Euler, sub-stepped at 240 Hz so it stays stable at any frame time.
+func springStep(_ current: SIMD3<Float>, _ target: SIMD3<Float>, velocity: inout SIMD3<Float>,
+                frequency: Float, dampingRatio: Float, dt: Float) -> SIMD3<Float> {
+    let omega = 2 * Float.pi * frequency
+    let stiffness = omega * omega
+    let damping = 2 * dampingRatio * omega
+    var x = current
+    var v = velocity
+    var remaining = max(dt, 0)
+    let maxStep: Float = 1.0 / 240.0
+    while remaining > 1e-6 {
+        let h = min(remaining, maxStep)
+        v += ((target - x) * stiffness - v * damping) * h
+        x += v * h
+        remaining -= h
+    }
+    velocity = v
+    return x
+}
+
+/// Camera rotation looking along `forward` with zero roll: the horizon stays level and +Y stays up, so
+/// windows and panels are always perfectly upright in front of the eyes. `right` is only used when
+/// looking straight up or down, where the heading is otherwise undefined.
+func levelCameraRotation(forward: SIMD3<Float>, right: SIMD3<Float>) -> simd_quatf {
+    let f = simd_length(forward) > 1e-5 ? simd_normalize(forward) : SIMD3<Float>(0, 0, -1)
+    let z = -f
+    var x = simd_cross(SIMD3<Float>(0, 1, 0), z)
+    if simd_length(x) < 1e-4 { x = SIMD3<Float>(right.x, 0, right.z) }
+    if simd_length(x) < 1e-4 { x = SIMD3<Float>(1, 0, 0) }
+    x = simd_normalize(x)
+    let y = simd_cross(z, x)
+    return simd_quatf(simd_float3x3(columns: (x, y, z)))
+}
+
 func smoothDamp(_ current: Float, _ target: Float, velocity: inout Float, smoothTime: Float, dt: Float) -> Float {
     let omega = 2 / max(smoothTime, 0.0001)
     let x = omega * dt

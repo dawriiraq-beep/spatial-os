@@ -44,7 +44,7 @@ Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` /
 ## VR headset, worlds & assistant (Phase 7)
 
 * **VR Mode** (dock): landscape side-by-side stereo for a phone-in-headset viewer. Calibrate IPD (55–72 mm) and
-  lens correction on the floating bar, then control everything hands-free: look at a button for 1.5 s (ring fills,
+  lens correction on the floating bar, then control everything hands-free: look at a button for 1.2 s (ring fills,
   glass click + haptic). Look down for the Control Center (apps, worlds, assistant, clock, battery, notifications).
 * **Worlds**: IMAX hall, night summit with aurora, cosmic nebula, rainy zen garden. Immersion Dial 0–100 %
   (HUD knob, Control Center, or Camera Control picker). Hands and people stay visible via ARKit segmentation.
@@ -64,11 +64,24 @@ Wire protocol: `[type u8][len u32 BE][payload]` — see `MirrorProtocol.swift` /
 * **Apps**: Control Center or dock → Apps. Shows installed apps (40 known schemes). Pick one, then
   *Open in glasses · 3D Window* (web version in a floating window, works inside the 360° worlds) or *Open native app*.
 
+## Live web apps, glass dock, VR & keyboard (Phase 10)
+
+* **Web apps** (YouTube, Instagram, TikTok, X, Google Maps, Messenger, WhatsApp Web, ChatGPT, Browser) render live:
+  the hidden `WebHostContainer` sits inside the app window behind the AR view, `WebFramePump` captures at 30 fps on
+  its own clock and `TextureUploadWorker` uploads frames in the background — the 120 Hz touch / render loop never waits.
+* **Dock**: one floating glass capsule (≤ 340 pt) — Apps · Worlds · VR · Assistant · Keyboard · More.
+* **VR**: tap **Exit VR** (top of either eye) or tap with two fingers anywhere to leave; inside the headset look
+  down 25° for the mini dock (dwell 1.2 s on an icon, or press a volume button), 40° for the control center.
+  The camera and LiDAR are off in VR (gyroscope head tracking, a 360° world as backdrop) to keep the phone cool.
+* **Keyboard**: appears only when you tap a text field in a page or press a keyboard button; it docks under the
+  window, tilted toward you, and closes with its ✕.
+
 ## Controls
 
 * **Look** at a window (front-camera eye gaze) → frame glows, haptic tick, audio rises; others duck.
-* **Touch**: drag the glass bezel to move, tap content to click, pinch to resize, two-finger vertical drag to
-  push / pull, double-tap to toggle curved cinema.
+* **Touch**: touch / swipe the page directly (tap = click, swipe = scroll with momentum, drag = pan maps), drag the
+  white grab pill to move the window, drag a corner to resize, pinch with two fingers to scale, depth bar on the
+  left edge to push / pull, double-tap the grab pill to toggle curved cinema.
 * **Air pinch** (back camera sees your hand): pinch = click, pinch + move = drag / scroll.
 * **Glasses**: plug in XREAL / Rokid / VITURE over USB-C → the scene moves to the glasses, the phone
   becomes an all-black trackpad (1-finger move, tap, 2-finger scroll / right-click, 3-finger drag).

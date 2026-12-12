@@ -10,6 +10,38 @@ struct PanelHit {
     let point: SIMD3<Float>
 }
 
+/// World pose of the 3D keyboard panel.
+struct KeyboardPlacement {
+    var position: SIMD3<Float>
+    var orientation: simd_quatf
+
+    /// Lean the panel back by `GlassKeyboardLayout.tiltDegrees` (rotation about local −X): its normal tips up
+    /// toward the user's eyes, its top edge leans away. No roll, ever.
+    static let tilt = simd_quatf(angle: -GlassKeyboardLayout.tiltDegrees * .pi / 180, axis: SIMD3<Float>(1, 0, 0))
+
+    /// Docked directly under `window`: the keyboard's top edge sits 0.12 m below the window's glass control
+    /// capsule (the white grab pill floats in that gap and stays grabbable), 7 cm toward the user so it never
+    /// intersects the window chrome, aligned with the window's heading and tilted 15° toward the user.
+    @MainActor
+    static func below(_ window: SpatialWindow) -> KeyboardPlacement {
+        let s = window.scale
+        let chromeBottom = (window.geometry.height / 2 + ControlBarLayout.gap + ControlBarLayout.height) * s
+        let top = SIMD3<Float>(0, -chromeBottom - 0.12, 0.07)
+        let half = GlassKeyboardLayout.panelSize.y / 2
+        let angle = GlassKeyboardLayout.tiltDegrees * .pi / 180
+        // In window space the tilted panel's top edge is half · (0, cos θ, −sin θ) away from its centre.
+        let center = top + SIMD3<Float>(0, -half * cosf(angle), half * sinf(angle))
+        let heading = yawFacing(window.orientation.act(SIMD3<Float>(0, 0, 1)))
+        return KeyboardPlacement(position: window.position + heading.act(center), orientation: heading * tilt)
+    }
+
+    /// Free-floating (no window to attach to, e.g. the assistant question): low in front of the viewer.
+    static func free(viewer: ViewerPose) -> KeyboardPlacement {
+        let p = viewer.position + viewer.horizontalForward * 0.9 + SIMD3<Float>(0, -0.42, 0)
+        return KeyboardPlacement(position: p, orientation: yawFacing(viewer.position - p) * tilt)
+    }
+}
+
 /// Content the coordinator needs each frame to draw / place the floating panels.
 struct PanelContentState {
     var controlCenter: ControlCenterState
@@ -18,19 +50,21 @@ struct PanelContentState {
     var controlCenterEnabled: Bool
     var keyboard: KeyboardArtworkState?
     var launcher: LauncherArtworkState?
+    /// Window the keyboard is docked under (nil → free-floating).
+    var keyboardPlacement: KeyboardPlacement?
 }
 
-/// Look-down control center, IPD calibration bar and assistant answer card.
+/// Look-down mini dock + control center (VR / glasses), IPD calibration bar, assistant answer card,
+/// the 3D keyboard and the app launcher.
 @MainActor
 final class PanelCoordinator {
-    let controlCenter = SpatialPanel(id: "control-center", size: SIMD2<Float>(0.78, 0.5))
+    let controlCenter = SpatialPanel(id: "control-center", size: SIMD2<Float>(0.70, 0.45))
     let calibration = SpatialPanel(id: "calibration", size: SIMD2<Float>(0.9, 0.28))
     let answer = SpatialPanel(id: "answer", size: SIMD2<Float>(0.8, 0.5))
 
-    let keyboard = SpatialPanel(id: "keyboard", size: GlassKeyboardLayout.panelSize,
-                                curvedRadius: GlassKeyboardLayout.curvatureRadius)
+    let keyboard = SpatialPanel(id: "keyboard", size: GlassKeyboardLayout.panelSize)
     let launcher = SpatialPanel(id: "launcher", size: LauncherLayout.panelSize)
-    let dock = SpatialPanel(id: "dock", size: SIMD2<Float>(0.96, 0.17))
+    let dock = SpatialPanel(id: "dock", size: DockLayout.panelSize)
 
     var all: [SpatialPanel] { [controlCenter, calibration, answer, keyboard, launcher, dock] }
 
@@ -39,8 +73,18 @@ final class PanelCoordinator {
     var wantsLauncher = false
     var controlCenterPinned = false
 
+    /// Head pitch (sin) that reveals the mini dock: 25° down, hides again above 20°.
+    static let dockShowPitch: Float = -0.423
+    static let dockHidePitch: Float = -0.342
+    /// Tilting further (40°) also opens the control center under the dock; hides above 34°.
+    static let controlCenterShowPitch: Float = -0.643
+    static let controlCenterHidePitch: Float = -0.559
+
     init() {
         keyboard.minRenderInterval = 0.06
+        keyboard.cornerRadius = 0.09
+        dock.minRenderInterval = 0.12
+        dock.cornerRadius = 0.5
     }
 
     /// Calibration bar stays visible until this time (or until "Done").
@@ -50,6 +94,8 @@ final class PanelCoordinator {
     private var lastKey: [String: String] = [:]
     private var lastRender: [String: CFTimeInterval] = [:]
     private var wasVisible: [String: Bool] = [:]
+    private var keyboardVelocity = SIMD3<Float>.zero
+    private var freeKeyboard: KeyboardPlacement?
 
     func showCalibration(until: CFTimeInterval) { calibrationUntil = until }
     func hideCalibration() { calibrationUntil = 0 }
@@ -60,20 +106,26 @@ final class PanelCoordinator {
         let fade = smoothingFactor(rate: 9, dt: dt)
         let forward = simd_normalize(viewer.forward)
 
-        // Control center: appears when the user looks down (pitch below ~30°), with hysteresis.
-        let looksDown = state.controlCenterEnabled && (forward.y < (controlCenter.opacity > 0.05 ? -0.42 : -0.50))
-        place(controlCenter, visible: looksDown || controlCenterPinned, fade: fade, viewer: viewer) {
-            (controlCenterPinned && !looksDown)
-                ? viewer.position + viewer.horizontalForward * 0.85 + SIMD3<Float>(0, -0.08, 0)
-                : viewer.position + forward * 0.9
-        }
-        // Dock sits just below the control center; both appear when the head tilts down ~30° and hide again.
+        // Mini dock: head tilted down 25° (hysteresis 20°).
+        let dockPitch = dock.opacity > 0.05 ? Self.dockHidePitch : Self.dockShowPitch
+        let looksDown = state.controlCenterEnabled && forward.y < dockPitch
         place(dock, visible: looksDown, fade: fade, viewer: viewer) {
-            viewer.position + forward * 0.9 + SIMD3<Float>(0, -0.40, 0)
+            viewer.position + forward * 0.85
         }
-        place(keyboard, visible: wantsKeyboard && state.keyboard != nil, fade: fade, viewer: viewer) {
-            viewer.position + viewer.horizontalForward * 1.0 + SIMD3<Float>(0, -0.40, 0)
+        // Control center: deeper tilt (40°) opens it right under the dock; or pinned (palm / dock button).
+        let ccPitch = controlCenter.opacity > 0.05 ? Self.controlCenterHidePitch : Self.controlCenterShowPitch
+        let looksFarDown = state.controlCenterEnabled && forward.y < ccPitch
+        place(controlCenter, visible: looksFarDown || controlCenterPinned, fade: fade, viewer: viewer) {
+            if looksFarDown, dock.opacity > 0.05 {
+                return dock.position + SIMD3<Float>(0, -(dock.size.y / 2 + 0.035 + controlCenter.size.y / 2), 0.02)
+            }
+            if controlCenterPinned && !looksFarDown {
+                return viewer.position + viewer.horizontalForward * 0.85 + SIMD3<Float>(0, -0.08, 0)
+            }
+            return viewer.position + forward * 0.9
         }
+        placeKeyboard(visible: wantsKeyboard && state.keyboard != nil, placement: state.keyboardPlacement,
+                      fade: fade, dt: dt, viewer: viewer)
         place(launcher, visible: wantsLauncher && state.launcher != nil, fade: fade, viewer: viewer) {
             viewer.position + viewer.horizontalForward * 1.25 + SIMD3<Float>(0, -0.02, 0)
         }
@@ -85,7 +137,7 @@ final class PanelCoordinator {
         }
 
         // Artwork (re-rendered only when its content changes, at most 5×/s).
-        if controlCenter.opacity > 0.02 || looksDown || controlCenterPinned {
+        if controlCenter.opacity > 0.02 || looksFarDown || controlCenterPinned {
             refresh(controlCenter, key: "\(state.controlCenter)", now: now) {
                 PanelRenderer.texture(ControlCenterArtwork(state: state.controlCenter)).map {
                     ($0, ControlCenterLayout.buttons())
@@ -100,8 +152,9 @@ final class PanelCoordinator {
             }
         }
         if dock.opacity > 0.02 || looksDown {
-            refresh(dock, key: "dock", now: now) {
-                PanelRenderer.texture(DockArtwork()).map { ($0, DockLayout.buttons()) }
+            let highlight = dock.hoverGlow > 0.3 ? dockHighlight : nil
+            refresh(dock, key: "dock|\(highlight ?? "")", now: now) {
+                PanelRenderer.texture(DockArtwork(highlight: highlight)).map { ($0, DockLayout.buttons()) }
             }
         }
         placeArtworkExtras(now: now, state: state)
@@ -111,6 +164,9 @@ final class PanelCoordinator {
             }
         }
     }
+
+    /// Dock button under the gaze (set by the app each frame) — drawn with a soft glow.
+    var dockHighlight: String?
 
     private func placeArtworkExtras(now: CFTimeInterval, state: PanelContentState) {
         if let k = state.keyboard, keyboard.opacity > 0.02 || wantsKeyboard {
@@ -125,6 +181,36 @@ final class PanelCoordinator {
                 PanelRenderer.texture(LauncherArtwork(state: l)).map { ($0, l.buttons) }
             }
         }
+    }
+
+    /// The keyboard follows its window every frame on a critically damped spring (no latching), keeps the
+    /// window's heading and the fixed 15° tilt, and fades in / out.
+    private func placeKeyboard(visible: Bool, placement: KeyboardPlacement?, fade: Float, dt: Float, viewer: ViewerPose) {
+        let was = wasVisible[keyboard.id] ?? false
+        wasVisible[keyboard.id] = visible
+        if visible {
+            let target: KeyboardPlacement
+            if let placement {
+                freeKeyboard = nil
+                target = placement
+            } else {
+                if freeKeyboard == nil || !was { freeKeyboard = KeyboardPlacement.free(viewer: viewer) }
+                target = freeKeyboard ?? KeyboardPlacement.free(viewer: viewer)
+            }
+            if !was || keyboard.opacity < 0.02 {
+                keyboard.position = target.position
+                keyboard.orientation = target.orientation
+                keyboardVelocity = .zero
+            } else {
+                keyboard.position = springStep(keyboard.position, target.position, velocity: &keyboardVelocity,
+                                               frequency: 4.5, dampingRatio: 1.0, dt: dt)
+                keyboard.orientation = simd_slerp(keyboard.orientation, target.orientation, smoothingFactor(rate: 14, dt: dt))
+            }
+        } else {
+            freeKeyboard = nil
+        }
+        keyboard.opacity += ((visible ? 1 : 0) - keyboard.opacity) * fade
+        if !visible && keyboard.opacity < 0.01 { keyboard.opacity = 0 }
     }
 
     private func place(_ panel: SpatialPanel, visible: Bool, fade: Float, viewer: ViewerPose,

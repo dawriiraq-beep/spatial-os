@@ -1,8 +1,9 @@
 import SwiftUI
 
-// Curved 3D glass keyboard. It is a `SpatialPanel` (cylinder section wrapped around the viewer) drawn
-// into every scene binding, so both eyes of the stereoscopic renderer see it. Keys are hit-tested with
-// the same ray as everything else: air pinch, touch, or gaze dwell (0.7 s).
+// 3D glass keyboard. It is a flat `SpatialPanel` drawn into every scene binding (so both eyes of the
+// stereoscopic renderer see it), hidden by default and attached under the active window: level (no roll),
+// tilted 15° toward the user. Keys are hit-tested with the same ray as everything else: touch, air pinch or
+// gaze dwell (0.7 s). A clear ✕ in the header closes it.
 
 enum KeyboardLayoutKind: String, Equatable, Sendable {
     case english, arabic, symbols
@@ -28,9 +29,13 @@ struct KeyboardArtworkState: Equatable {
 
 enum GlassKeyboardLayout {
     static let canvas = CGSize(width: 1100, height: 440)
-    static let panelSize = SIMD2<Float>(1.1, 0.44)
-    static let curvatureRadius: Float = 1.0
+    /// Physical size (same 2.5 : 1 aspect as the canvas) — fits under a typical window.
+    static let panelSize = SIMD2<Float>(0.82, 0.328)
+    /// Tilt toward the user (degrees) when docked under a window.
+    static let tiltDegrees: Float = 15
     static let headerHeight: CGFloat = 70
+    /// Header close button (canvas points).
+    static let closeRect = CGRect(x: 1022, y: 8, width: 66, height: 56)
     private static let rowTop: CGFloat = 80
     private static let rowHeight: CGFloat = 86
     private static let rowGap: CGFloat = 4
@@ -48,10 +53,9 @@ enum GlassKeyboardLayout {
             KeyDef(id: "act:sym", label: kind == .symbols ? "ABC" : "123", weight: 1.3, style: .action),
             KeyDef(id: "act:lang", label: langLabel, weight: 1.3, style: .action),
             KeyDef(id: "act:mic", label: "🎤", weight: 1.2, style: .action),
-            KeyDef(id: "act:space", label: kind == .arabic ? "مسافة" : "space", weight: 4.6),
+            KeyDef(id: "act:space", label: kind == .arabic ? "مسافة" : "space", weight: 5.7),
             KeyDef(id: "k:.", label: ".", weight: 1),
-            KeyDef(id: "k:,", label: kind == .arabic ? "،" : ",", weight: 1),
-            KeyDef(id: "act:close", label: "✕", weight: 1.1, style: .action)
+            KeyDef(id: "k:,", label: kind == .arabic ? "،" : ",", weight: 1)
         ]
         switch kind {
         case .english:
@@ -101,11 +105,16 @@ enum GlassKeyboardLayout {
     }
 
     static func buttons(kind: KeyboardLayoutKind, shift: Bool, returnLabel: String) -> [PanelButton] {
-        rects(for: rows(kind: kind, shift: shift, returnLabel: returnLabel)).map {
-            PanelButton(id: $0.key.id,
-                        rect: CGRect(x: $0.rect.minX / canvas.width, y: $0.rect.minY / canvas.height,
-                                     width: $0.rect.width / canvas.width, height: $0.rect.height / canvas.height))
+        var result = rects(for: rows(kind: kind, shift: shift, returnLabel: returnLabel)).map {
+            PanelButton(id: $0.key.id, rect: normalized($0.rect))
         }
+        result.append(PanelButton(id: "act:close", rect: normalized(closeRect)))
+        return result
+    }
+
+    private static func normalized(_ r: CGRect) -> CGRect {
+        CGRect(x: r.minX / canvas.width, y: r.minY / canvas.height,
+               width: r.width / canvas.width, height: r.height / canvas.height)
     }
 }
 
@@ -134,8 +143,20 @@ struct GlassKeyboardArtwork: View {
                     .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Color.white.opacity(0.14)))
                     .environment(\.layoutDirection, state.kind == .arabic ? .rightToLeft : .leftToRight)
             }
-            .padding(.horizontal, 20).padding(.top, 10)
-            .frame(width: c.width, height: GlassKeyboardLayout.headerHeight, alignment: .leading)
+            .padding(.leading, 20).padding(.top, 10)
+            .frame(width: GlassKeyboardLayout.closeRect.minX - 12, height: GlassKeyboardLayout.headerHeight, alignment: .leading)
+
+            // Close (✕) — always visible in the header.
+            let close = GlassKeyboardLayout.closeRect
+            let closeHovered = state.highlight == "act:close"
+            Image(systemName: "xmark")
+                .font(.system(size: 26, weight: .bold))
+                .foregroundStyle(.white)
+                .frame(width: close.height, height: close.height)
+                .background(Circle().fill(Color.white.opacity(closeHovered ? 0.6 : 0.24)))
+                .overlay(Circle().stroke(Color.white.opacity(closeHovered ? 0.95 : 0.5), lineWidth: closeHovered ? 3 : 1.2))
+                .scaleEffect(closeHovered ? 1.08 : 1)
+                .position(x: close.midX, y: close.midY)
 
             ForEach(Array(layout.enumerated()), id: \.offset) { _, item in
                 let hovered = state.highlight == item.key.id

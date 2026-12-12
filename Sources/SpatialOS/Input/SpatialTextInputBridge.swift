@@ -27,6 +27,26 @@ final class SpatialTextInputBridge {
 
     var isVisible: Bool { target != nil }
 
+    /// Web page the keyboard is attached to (its address field or the page itself).
+    var webContent: WebWindowContent? {
+        switch target {
+        case .webAddress(let web), .webPage(let web): return web
+        case .pc, .assistant, nil: return nil
+        }
+    }
+
+    /// True while keys go to the PC mirror.
+    var isTargetingPC: Bool {
+        if case .pc = target { return true }
+        return false
+    }
+
+    /// True while keys type straight into `web`'s focused element.
+    func isTypingIntoPage(_ web: WebWindowContent) -> Bool {
+        if case .webPage(let current) = target { return current === web }
+        return false
+    }
+
     /// Called with the question text when the assistant field is submitted.
     @ObservationIgnored var onAssistantSubmit: (@MainActor (String) -> Void)?
     @ObservationIgnored var onStatus: (@MainActor (String) -> Void)?

@@ -1,11 +1,13 @@
 import SwiftUI
 import simd
 
-/// Phone-screen chrome shown over the AR camera: a tiny status dot, the air-hand cursor, depth dial,
-/// immersion dial and a floating glass dock. (Window controls live on each window's own glass capsule.)
+/// Phone-screen chrome shown over the AR camera: a tiny status dot, the air-hand cursor, a slim depth bar
+/// (left edge), the immersion dial (right edge) and a compact floating visionOS-style glass dock centred at the
+/// bottom. Window controls live on each window's own glass capsule.
 struct HUDView: View {
     @Environment(AppModel.self) private var model
     @State private var urlText = ""
+    @State private var showLibrary = false
 
     var body: some View {
         @Bindable var model = model
@@ -21,15 +23,15 @@ struct HUDView: View {
             }
 
             HStack {
-                DepthDialView()
-                    .padding(.leading, 8)
+                DepthBarView()
+                    .padding(.leading, 10)
                 Spacer()
                 ImmersionDialView()
-                    .padding(.trailing, 8)
+                    .padding(.trailing, 10)
             }
             .frame(maxHeight: .infinity)
 
-            VStack(spacing: 0) {
+            VStack(spacing: 10) {
                 HStack {
                     StatusDot()
                     Spacer()
@@ -38,12 +40,16 @@ struct HUDView: View {
                 Spacer()
                 if model.assistant.phase != .idle {
                     AssistantChip()
-                        .padding(.bottom, 8)
                 }
-                DockView()
-                    .padding(.bottom, 24)
+                if showLibrary {
+                    AppLibraryCard(isPresented: $showLibrary)
+                        .transition(.move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
+                }
+                GlassDock(showLibrary: $showLibrary)
+                    .padding(.bottom, 26)
             }
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 16)
+            .animation(.spring(response: 0.34, dampingFraction: 0.82), value: showLibrary)
         }
         .alert("Open address or search", isPresented: $model.showURLEntry) {
             TextField("example.com", text: $urlText)
@@ -88,83 +94,119 @@ private struct StatusDot: View {
     }
 }
 
-/// Vertical window-depth dial (pull the focused window toward you / push it away).
-private struct DepthDialView: View {
+// MARK: Depth bar
+
+/// Slim vertical glass depth bar on the left edge: drag to pull the focused window toward you / push it away.
+/// Vertically centred, so it never overlaps the status dot (top) or the dock (bottom).
+private struct DepthBarView: View {
     @Environment(AppModel.self) private var model
 
     var body: some View {
         if let window = model.windows.focusedWindow, !window.isCinema {
             let viewer = model.currentViewer
             let distance = Double(simd_distance(window.targetPosition, viewer.position))
+            let fraction = CGFloat(((distance - 0.5) / 5.5).clamped(to: 0...1))
             VStack(spacing: 8) {
-                Image(systemName: "plus").font(.system(size: 12, weight: .bold))
+                Image(systemName: "arrow.up.to.line.compact")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(0.8)
                 GeometryReader { geo in
                     ZStack(alignment: .bottom) {
-                        Capsule().fill(.white.opacity(0.18))
-                        Capsule().fill(.white.opacity(0.85))
-                            .frame(height: geo.size.height * CGFloat(((distance - 0.5) / 5.5).clamped(to: 0...1)))
+                        Capsule().fill(.white.opacity(0.16))
+                        Capsule()
+                            .fill(LinearGradient(colors: [.white, .white.opacity(0.7)], startPoint: .top, endPoint: .bottom))
+                            .frame(height: max(geo.size.height * fraction, 6))
                     }
-                    .contentShape(Rectangle())
+                    .contentShape(Rectangle().inset(by: -14))
                     .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
-                        let fraction = 1 - Double(drag.location.y / geo.size.height).clamped(to: 0...1)
-                        model.windows.setDistance(window.id, to: Float(0.5 + fraction * 5.5), viewer: model.currentViewer)
+                        let f = 1 - Double(drag.location.y / max(geo.size.height, 1)).clamped(to: 0...1)
+                        model.windows.setDistance(window.id, to: Float(0.5 + f * 5.5), viewer: model.currentViewer)
                     })
                 }
-                .frame(width: 10, height: 150)
-                Image(systemName: "minus").font(.system(size: 12, weight: .bold))
+                .frame(width: 6, height: 150)
+                Image(systemName: "arrow.down.to.line.compact")
+                    .font(.system(size: 11, weight: .semibold))
+                    .opacity(0.8)
             }
-            .padding(.vertical, 14).padding(.horizontal, 12)
-            .glassPanel(cornerRadius: 22)
+            .foregroundStyle(.white)
+            .padding(.vertical, 12).padding(.horizontal, 11)
+            .background(.ultraThinMaterial, in: Capsule())
+            .overlay(Capsule().strokeBorder(Self.rim, lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.22), radius: 12, y: 5)
+            .accessibilityLabel("Window depth")
+            .transition(.opacity)
         }
     }
+
+    static let rim = LinearGradient(colors: [.white.opacity(0.7), .white.opacity(0.12)],
+                                    startPoint: .top, endPoint: .bottom)
 }
 
-private struct DockView: View {
+// MARK: Floating glass dock
+
+/// Compact visionOS dock: a single floating glass capsule, centred, at most 340 pt wide, 28 pt corners,
+/// `.ultraThinMaterial` with a 0.5 pt specular rim and a soft shadow. Six SF Symbol glyphs with a glassy
+/// gradient; the active one glows. Everything else lives in the app library card or the "more" menu, so no
+/// icon is ever clipped.
+private struct GlassDock: View {
     @Environment(AppModel.self) private var model
+    @Binding var showLibrary: Bool
+
+    static let maxWidth: CGFloat = 340
+    static let cornerRadius: CGFloat = 28
+    static let glyph: CGFloat = 46
+    static let spacing: CGFloat = 6
+    static let padding: CGFloat = 10
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 14) {
-                ForEach(WebService.allCases) { service in
-                    DockButton(symbol: service.symbol, title: service.title, tint: tint(for: service)) { model.open(service) }
-                }
-                DockButton(symbol: "display", title: "PC Mirror", tint: .teal) { model.beginPCMirror() }
-                DockButton(symbol: "visionpro", title: "VR Mode", tint: .indigo) { model.enterVR() }
-                DockButton(symbol: "circle.grid.3x3.fill", title: "Apps", tint: .purple) { model.toggleLauncher() }
-                Menu {
-                    ForEach(ImmersiveEnvironment.allCases) { env in
-                        Button { model.environments.select(env) } label: { Label(env.title, systemImage: env.symbol) }
-                    }
-                    Button("Real room", systemImage: "camera.viewfinder") { model.environments.select(nil) }
-                } label: {
-                    DockIcon(symbol: "globe.europe.africa.fill", title: "Worlds", tint: .cyan)
-                }
-                .buttonStyle(SpringPressStyle())
-                DockButton(symbol: model.assistant.phase == .listening ? "waveform.circle.fill" : "mic.fill",
-                           title: "Assistant", tint: .pink) { model.assistant.toggleListening() }
-                DockButton(symbol: "text.bubble", title: "Ask AI", tint: .mint) { model.presentAssistantKeyboard() }
-                if model.focusedWebContent != nil {
-                    DockButton(symbol: "link", title: "Address", tint: .blue) { model.presentAddressKeyboard() }
-                }
-                DockButton(symbol: "circle.grid.3x3", title: "Arrange", tint: .orange) { model.arrange() }
-                DockButton(symbol: "square.and.arrow.down", title: "Save Room", tint: .green) { model.saveRoom() }
-                DockButton(symbol: "gearshape.fill", title: "Settings", tint: .gray) { model.showSettings = true }
+        let listening = model.assistant.phase == .listening
+        HStack(spacing: Self.spacing) {
+            DockGlyphButton(symbol: "square.grid.2x2.fill", label: "Apps", selected: showLibrary) {
+                showLibrary.toggle()
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
+            Menu {
+                ForEach(ImmersiveEnvironment.allCases) { env in
+                    Button { model.environments.select(env) } label: { Label(env.title, systemImage: env.symbol) }
+                }
+                Divider()
+                Button("Real room", systemImage: "camera.viewfinder") { model.environments.select(nil) }
+            } label: {
+                DockGlyph(symbol: model.environments.current?.symbol ?? "globe.europe.africa.fill",
+                          selected: model.environments.current != nil)
+            }
+            .buttonStyle(SpringPressStyle())
+            .accessibilityLabel("Worlds")
+            DockGlyphButton(symbol: "visionpro", label: "VR mode", selected: model.vrActive) {
+                showLibrary = false
+                model.enterVR()
+            }
+            DockGlyphButton(symbol: listening ? "waveform" : "mic.fill", label: "Assistant", selected: listening) {
+                model.assistant.toggleListening()
+            }
+            .contextMenu {
+                Button("Type a question", systemImage: "text.bubble") { model.presentAssistantKeyboard() }
+            }
+            DockGlyphButton(symbol: "keyboard", label: "Keyboard", selected: model.textInput.isVisible) {
+                model.toggleKeyboard()
+            }
+            Menu {
+                Button("PC Mirror", systemImage: "display") { model.beginPCMirror() }
+                Button("Address / Search", systemImage: "link") { model.presentAddressKeyboard() }
+                Button("Ask AI (type)", systemImage: "text.bubble") { model.presentAssistantKeyboard() }
+                Button("Arrange windows", systemImage: "rectangle.3.group") { model.arrange() }
+                Button("Save room", systemImage: "square.and.arrow.down") { model.saveRoom() }
+                Divider()
+                Button("Settings", systemImage: "gearshape") { model.showSettings = true }
+            } label: {
+                DockGlyph(symbol: "ellipsis", selected: false)
+            }
+            .buttonStyle(SpringPressStyle())
+            .accessibilityLabel("More")
         }
-        .glassPanel(cornerRadius: 34)
-    }
-
-    private func tint(for service: WebService) -> Color {
-        switch service {
-        case .youtube: return .red
-        case .tiktok: return Color(red: 0.1, green: 0.1, blue: 0.14)
-        case .instagram: return .pink
-        case .x: return Color(red: 0.15, green: 0.15, blue: 0.18)
-        case .browser: return .blue
-        case .chatgpt: return .teal
-        case .whatsapp: return .green
-        }
+        .padding(.horizontal, Self.padding)
+        .padding(.vertical, 8)
+        .frame(maxWidth: Self.maxWidth)
+        .glassCapsule(cornerRadius: Self.cornerRadius)
     }
 }
 
@@ -172,41 +214,112 @@ private struct DockView: View {
 private struct SpringPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 1.22 : 1.0)
-            .animation(.spring(response: 0.28, dampingFraction: 0.55), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 1.14 : 1.0)
+            .animation(.spring(response: 0.26, dampingFraction: 0.58), value: configuration.isPressed)
     }
 }
 
-private struct DockButton: View {
+private struct DockGlyphButton: View {
     let symbol: String
-    let title: String
-    var tint: Color = .white
+    let label: String
+    var selected = false
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) { DockIcon(symbol: symbol, title: title, tint: tint) }
+        Button(action: action) { DockGlyph(symbol: symbol, selected: selected) }
             .buttonStyle(SpringPressStyle())
+            .accessibilityLabel(label)
     }
 }
 
-private struct DockIcon: View {
+/// One glass glyph: hierarchical SF Symbol with a white→frost gradient inside a faint glass disc; selected
+/// glyphs get a brighter disc, a crisper rim and a soft cyan glow.
+private struct DockGlyph: View {
     let symbol: String
-    let title: String
-    var tint: Color = .white
+    var selected = false
+    var tint: Color = .cyan
 
     var body: some View {
-        VStack(spacing: 5) {
-            Image(systemName: symbol)
-                .font(.system(size: 23, weight: .semibold))
-                .foregroundStyle(.white)
-                .frame(width: 52, height: 52)
-                .background(Circle().fill(LinearGradient(colors: [tint.opacity(0.95), tint.opacity(0.62)],
-                                                         startPoint: .topLeading, endPoint: .bottomTrailing)))
-                .overlay(Circle().stroke(.white.opacity(0.5), lineWidth: 0.5))
-                .shadow(color: tint.opacity(0.45), radius: 6, y: 3)
-            Text(title).font(.system(size: 10, weight: .medium)).lineLimit(1).foregroundStyle(.white)
+        Image(systemName: symbol)
+            .font(.system(size: 19, weight: .semibold))
+            .symbolRenderingMode(.hierarchical)
+            .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.74)], startPoint: .top, endPoint: .bottom))
+            .frame(maxWidth: GlassDock.glyph, minHeight: GlassDock.glyph, maxHeight: GlassDock.glyph)
+            .aspectRatio(1, contentMode: .fit)
+            .background(
+                Circle().fill(LinearGradient(colors: [.white.opacity(selected ? 0.34 : 0.14),
+                                                      .white.opacity(selected ? 0.10 : 0.03)],
+                                             startPoint: .topLeading, endPoint: .bottomTrailing)))
+            .overlay(Circle().strokeBorder(.white.opacity(selected ? 0.6 : 0.2), lineWidth: 0.5))
+            .shadow(color: selected ? tint.opacity(0.6) : .clear, radius: selected ? 10 : 0)
+            .contentShape(Circle())
+            .animation(.smooth(duration: 0.2), value: selected)
+    }
+}
+
+// MARK: App library
+
+/// Glass card above the dock with every embedded web app plus the device-app launcher and PC mirror.
+private struct AppLibraryCard: View {
+    @Environment(AppModel.self) private var model
+    @Binding var isPresented: Bool
+
+    private let columns = Array(repeating: GridItem(.flexible(), spacing: 8), count: 4)
+
+    var body: some View {
+        LazyVGrid(columns: columns, spacing: 12) {
+            ForEach(WebService.allCases) { service in
+                let tint = Color(red: service.tint.x, green: service.tint.y, blue: service.tint.z)
+                LibraryTile(symbol: service.symbol, title: service.title, tint: tint,
+                            selected: model.focusedService == service) {
+                    model.open(service)
+                    isPresented = false
+                }
+            }
+            LibraryTile(symbol: "circle.grid.3x3.fill", title: "More Apps", tint: .purple, selected: false) {
+                model.toggleLauncher()
+                isPresented = false
+            }
+            LibraryTile(symbol: "display", title: "PC Mirror", tint: .teal, selected: model.mirror.isActive) {
+                model.beginPCMirror()
+                isPresented = false
+            }
         }
-        .frame(width: 62)
+        .padding(14)
+        .frame(maxWidth: GlassDock.maxWidth)
+        .glassCapsule(cornerRadius: GlassDock.cornerRadius)
+    }
+}
+
+private struct LibraryTile: View {
+    let symbol: String
+    let title: String
+    let tint: Color
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                Image(systemName: symbol)
+                    .font(.system(size: 21, weight: .semibold))
+                    .symbolRenderingMode(.hierarchical)
+                    .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.78)], startPoint: .top, endPoint: .bottom))
+                    .frame(width: 50, height: 50)
+                    .background(Circle().fill(LinearGradient(colors: [tint.opacity(selected ? 0.6 : 0.38), .white.opacity(0.05)],
+                                                             startPoint: .topLeading, endPoint: .bottomTrailing)))
+                    .overlay(Circle().strokeBorder(.white.opacity(selected ? 0.7 : 0.25), lineWidth: 0.5))
+                    .shadow(color: selected ? tint.opacity(0.7) : .clear, radius: selected ? 9 : 0)
+                Text(title)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+            }
+            .frame(maxWidth: .infinity)
+        }
+        .buttonStyle(SpringPressStyle())
+        .accessibilityLabel(title)
     }
 }
 
@@ -220,7 +333,8 @@ private struct AssistantChip: View {
             Text(label(phase)).font(.footnote.weight(.semibold)).lineLimit(2)
         }
         .padding(.horizontal, 14).padding(.vertical, 8)
-        .glassPanel(cornerRadius: 18)
+        .frame(maxWidth: GlassDock.maxWidth)
+        .glassCapsule(cornerRadius: 18)
         .allowsHitTesting(false)
     }
 
@@ -238,30 +352,30 @@ private struct AssistantChip: View {
 /// Digital-Crown-style Immersion Dial: drag around the ring, 0 % = real room, 100 % = full 360° world.
 private struct ImmersionDialView: View {
     @Environment(AppModel.self) private var model
-    private let size: CGFloat = 84
+    private let size: CGFloat = 76
 
     var body: some View {
         let value = CGFloat(model.environments.immersionTarget)
         let angle = Angle.degrees(-135 + Double(value) * 270)
         ZStack {
             Circle().fill(.ultraThinMaterial)
-            Circle().stroke(.white.opacity(0.2), lineWidth: 5).padding(8)
+            Circle().stroke(.white.opacity(0.2), lineWidth: 4).padding(8)
             Circle().trim(from: 0, to: value * 0.75)
-                .stroke(.white.opacity(0.9), style: StrokeStyle(lineWidth: 5, lineCap: .round))
+                .stroke(.white.opacity(0.9), style: StrokeStyle(lineWidth: 4, lineCap: .round))
                 .rotationEffect(.degrees(135))
                 .padding(8)
-            Circle().fill(.white).frame(width: 9, height: 9)
+            Circle().fill(.white).frame(width: 8, height: 8)
                 .offset(y: -(size / 2 - 8))
                 .rotationEffect(angle)
             VStack(spacing: 0) {
-                Image(systemName: model.environments.current?.symbol ?? "camera.viewfinder").font(.system(size: 14))
-                Text(model.environments.percentText).font(.system(size: 12, weight: .bold, design: .rounded)).monospacedDigit()
+                Image(systemName: model.environments.current?.symbol ?? "camera.viewfinder").font(.system(size: 13))
+                Text(model.environments.percentText).font(.system(size: 11, weight: .bold, design: .rounded)).monospacedDigit()
             }
         }
         .foregroundStyle(.white)
         .frame(width: size, height: size)
-        .overlay(Circle().stroke(.white.opacity(0.35), lineWidth: 1))
-        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
+        .overlay(Circle().strokeBorder(DepthBarView.rim, lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
         .gesture(DragGesture(minimumDistance: 0).onChanged { drag in
             let dx = drag.location.x - size / 2
             let dy = drag.location.y - size / 2
@@ -270,5 +384,20 @@ private struct ImmersionDialView: View {
             model.environments.setImmersion(Float((degrees + 135) / 270))
         })
         .accessibilityLabel("Immersion")
+    }
+}
+
+extension View {
+    /// Floating visionOS glass: ultra-thin material, 0.5 pt specular rim (bright top-left → faint
+    /// bottom-right) and a soft drop shadow.
+    func glassCapsule(cornerRadius: CGFloat) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        return self
+            .foregroundStyle(.white)
+            .background(.ultraThinMaterial, in: shape)
+            .overlay(shape.strokeBorder(LinearGradient(colors: [.white.opacity(0.75), .white.opacity(0.18), .white.opacity(0.05)],
+                                                       startPoint: .topLeading, endPoint: .bottomTrailing),
+                                        lineWidth: 0.5))
+            .shadow(color: .black.opacity(0.28), radius: 18, y: 8)
     }
 }

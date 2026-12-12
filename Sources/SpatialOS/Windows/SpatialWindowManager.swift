@@ -37,6 +37,8 @@ final class SpatialWindowManager {
     /// A window finished moving (drag end, arrange, recenter): re-anchor it in the real room.
     @ObservationIgnored var onWindowRemoved: (@MainActor (SpatialWindow) -> Void)?
     @ObservationIgnored var onWindowSettled: (@MainActor (SpatialWindow) -> Void)?
+    /// A tap landed inside a web page; `true` when it focused a text field.
+    @ObservationIgnored var onWebTextFieldTap: (@MainActor (SpatialWindow, Bool) -> Void)?
 
     // MARK: Pointer / gaze state
     @ObservationIgnored private(set) var pointerHit: WindowHit?
@@ -76,6 +78,11 @@ final class SpatialWindowManager {
 
     var focusedWindow: SpatialWindow? { window(focusedID) ?? window(gazeWindowID) ?? windows.last }
 
+    /// Window that shows `content` (identity match).
+    func window(containing content: AnyObject) -> SpatialWindow? {
+        windows.first { $0.content === content }
+    }
+
     // MARK: Lifecycle
 
     @discardableResult
@@ -100,6 +107,12 @@ final class SpatialWindowManager {
             guard let window else { return }
             window.title = window.content.title
             window.markBarDirty()
+        }
+        if let web = content as? WebWindowContent {
+            web.onTextFieldTap = { [weak self, weak window] _, editable in
+                guard let self, let window else { return }
+                self.onWebTextFieldTap?(window, editable)
+            }
         }
         windows.append(window)
         content.start()
@@ -298,18 +311,20 @@ final class SpatialWindowManager {
         pinchAmount = 1
         haptics.play(.pinchDown)
         switch hit.region {
-        case .bezel where !w.isCinema && !w.isPinned && !isFrozen && Self.isCorner(hit, window: w):
+        case .bezel where !w.isCinema && !w.isPinned && !isFrozen:
+            // Corner handle → resize.
             let startDistance = max(simd_length(hit.point - w.position), 0.05)
             active = ActivePointer(windowID: w.id, mode: .resizeWindow(startScale: w.targetScale, startDistance: startDistance),
                                    distance: hit.distance, grabOffset: .zero, lastU: hit.u, lastV: hit.v)
-        case .bezel where !w.isCinema && !w.isPinned && !isFrozen,
-             .grab where !w.isCinema && !w.isPinned && !isFrozen:
+        case .grab where !w.isCinema && !w.isPinned && !isFrozen:
+            // The white grab pill is the only move handle: one finger, spring-damped follow.
             active = ActivePointer(windowID: w.id, mode: .dragWindow, distance: hit.distance,
                                    grabOffset: w.targetPosition - hit.point, lastU: hit.u, lastV: hit.v,
                                    radius: simd_length(w.targetPosition - viewer.position))
         case .grab:
             active = nil
         case .bezel, .content:
+            // Direct touch: the 3D hit point becomes the page's (x, y).
             active = ActivePointer(windowID: w.id, mode: .content, distance: hit.distance,
                                    grabOffset: .zero, lastU: hit.u, lastV: hit.v)
             w.content.pointerBegan(u: hit.u, v: hit.v)
@@ -357,13 +372,6 @@ final class SpatialWindowManager {
         case .bar:
             break
         }
-    }
-
-    /// Bezel hit near a window corner (within 20 % of the height on both axes).
-    private static func isCorner(_ hit: WindowHit, window: SpatialWindow) -> Bool {
-        let edgeU = min(hit.u, 1 - hit.u) * window.geometry.aspect
-        let edgeV = min(hit.v, 1 - hit.v)
-        return edgeU < 0.2 && edgeV < 0.2
     }
 
     func pointerEnded(ray: Ray?, viewer: ViewerPose, cancelled: Bool = false) {
@@ -426,9 +434,12 @@ final class SpatialWindowManager {
 
     /// - Parameters:
     ///   - gazeRay: eye/head/pointer ray used for hover focus.
+    ///   - reticleFallbackDistance: when set (VR), the gaze reticle is always drawn — at this distance along
+    ///     the gaze ray when it does not touch a window or panel.
     func tick(dt: Float, now: CFTimeInterval, viewer: ViewerPose, gazeRay: Ray, lighting: RoomLighting,
               panels: [SpatialPanel] = [], environment: EnvironmentState = .none,
-              dwell: Float = 0, reticleScale: Float = 1, reticleOverride: SIMD3<Float>? = nil) {
+              dwell: Float = 0, reticleScale: Float = 1, reticleOverride: SIMD3<Float>? = nil,
+              reticleFallbackDistance: Float? = nil) {
         lastViewer = viewer
         lastLighting = lighting
         let poseK = smoothingFactor(rate: 14, dt: dt)
@@ -460,10 +471,14 @@ final class SpatialWindowManager {
         }
 
         for w in windows {
-            // Pose smoothing: exponential spring damping (no overshoot, no jitter).
+            // Pose: damped spring — snappy and slightly elastic under the finger, softer when settling.
             let dragging = active?.windowID == w.id
-            let smoothTime: Float = dragging ? 0.05 : 0.14
-            w.position = smoothDamp(w.position, w.targetPosition, velocity: &w.velocity, smoothTime: smoothTime, dt: dt)
+            if isFrozen && !dragging {
+                w.velocity = .zero
+            } else {
+                w.position = springStep(w.position, w.targetPosition, velocity: &w.velocity,
+                                        frequency: dragging ? 5.5 : 3.0, dampingRatio: dragging ? 0.78 : 0.92, dt: dt)
+            }
             w.orientation = simd_slerp(w.orientation, w.targetOrientation, poseK)
             w.scale = smoothDamp(w.scale, w.targetScale, velocity: &w.scaleVelocity, smoothTime: 0.10, dt: dt)
 
@@ -478,7 +493,10 @@ final class SpatialWindowManager {
         }
         audio.update(listener: viewer.transform, windows: windows, dt: dt)
 
-        let reticlePoint = reticleOverride ?? hit?.point
+        var reticlePoint = reticleOverride ?? hit?.point
+        if reticlePoint == nil, let distance = reticleFallbackDistance {
+            reticlePoint = gazeRay.point(at: distance)
+        }
         let reticle = ReticleState(
             point: reticlePoint,
             normal: reticlePoint.map { simd_normalize(viewer.position - $0) } ?? SIMD3<Float>(0, 0, 1),

@@ -1,8 +1,14 @@
 import UIKit
 @preconcurrency import WebKit
 
-/// Renders a live web page (YouTube, TikTok, Instagram, X, generic browser) into a RealityKit texture
-/// at Retina density and routes spatial pointer input back into the page.
+/// A live web app (YouTube, Instagram, TikTok, X, Google Maps, Messenger, WhatsApp Web, ChatGPT, browser)
+/// rendered into a RealityKit texture, with direct touch forwarding back into the page.
+///
+/// Frame path: `WebFramePump` (30 Hz, its own clock) → `takeSnapshot` (rendered out of process by WebKit;
+/// a render-server `drawHierarchy` capture only while hardware video is playing) → `LiveTexture` →
+/// background `TextureUploadWorker`. Touch path: every 120 Hz `tick` flushes coalesced scroll deltas
+/// (native `UIScrollView` offset for the document, one in-flight JS call for inner scrollers) plus fling
+/// momentum, so fingers never queue up JavaScript round-trips.
 @MainActor
 final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKUIDelegate {
     let service: WebService
@@ -11,6 +17,8 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     let contentAspect: Float
 
     var onChange: (@MainActor () -> Void)?
+    /// A tap landed in the page: `true` when it focused an editable field (opens the 3D keyboard).
+    var onTextFieldTap: (@MainActor (WebWindowContent, Bool) -> Void)?
     private(set) var title: String
     private(set) var isLoading = false
     private(set) var canGoBack = false
@@ -23,20 +31,41 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     var persistedURL: String? { webView.url?.absoluteString }
 
     private let viewport: CGSize
-    private var lastSnapshot: CFTimeInterval = 0
-    private var snapshotInFlight = false
+    private var active = false
+    private var isFocused = false
+
+    // Capture
+    private var lastCapture: CFTimeInterval = 0
+    private var captureInFlight = false
     private var videoPlaying = false
     private var lastVideoPoll: CFTimeInterval = 0
+    private var videoRenderer: UIGraphicsImageRenderer?
+    private var videoRendererScale: CGFloat = 0
+
+    // Audio
     private var lastGainApply: CFTimeInterval = 0
     private var appliedGain: Float = -1
     private var gain: Float = 1
-    private var active = false
 
-    // pointer state
+    // Direct touch
+    private enum ScrollTarget { case unknown, document, element, drag }
+    private var scrollTarget: ScrollTarget = .unknown
+    private var pointerToken = 0
+    private var pointerDown = false
     private var downU: Float = 0, downV: Float = 0
     private var lastU: Float = 0, lastV: Float = 0
     private var downTime: CFTimeInterval = 0
+    private var lastMoveTime: CFTimeInterval = 0
+    private var lastTickTime: CFTimeInterval = 0
     private var moved = false
+    /// Scroll still to apply, in web-view points (positive y scrolls the content up).
+    private var pendingScroll = CGPoint.zero
+    /// Fling velocity in points per second, applied after the finger lifts.
+    private var velocity = CGPoint.zero
+    private var scrollJSInFlight = false
+    private var dragStarted = false
+    private var dragPending = false
+    private var dragJSInFlight = false
 
     init(service: WebService, url: URL? = nil) throws {
         self.service = service
@@ -48,48 +77,72 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         config.allowsInlineMediaPlayback = true
         config.mediaTypesRequiringUserActionForPlayback = []
         config.allowsPictureInPictureMediaPlayback = false
+        config.suppressesIncrementalRendering = false
         config.defaultWebpagePreferences.preferredContentMode = service.prefersDesktop ? .desktop : .mobile
         config.defaultWebpagePreferences.allowsContentJavaScript = true
         // Persistent cookies / logins shared by every window.
         config.websiteDataStore = WKWebsiteDataStore.default()
-        config.applicationNameForUserAgent = nil
 
         let view = WKWebView(frame: CGRect(origin: .zero, size: service.viewport), configuration: config)
         view.isOpaque = true
         view.backgroundColor = UIColor(white: 0.04, alpha: 1)
         view.scrollView.backgroundColor = UIColor(white: 0.04, alpha: 1)
         view.scrollView.contentInsetAdjustmentBehavior = .never
+        view.scrollView.bounces = false
         view.allowsBackForwardNavigationGestures = false
         view.allowsLinkPreview = false
         view.customUserAgent = service.userAgent
         self.webView = view
 
-        self.texture = try LiveTexture(width: Int(service.viewport.width * 2), height: Int(service.viewport.height * 2))
+        // ~1.5× the CSS viewport (long edge ≤ 2048 px): sharp text in the headset, cheap to upload at 30 fps.
+        let textureScale = min(1.5, 2048 / max(service.viewport.width, service.viewport.height))
+        self.texture = try LiveTexture(width: Int((service.viewport.width * textureScale).rounded()),
+                                       height: Int((service.viewport.height * textureScale).rounded()))
         super.init()
         view.navigationDelegate = self
         view.uiDelegate = self
-        WebHostContainer.shared.add(view)
-        view.load(URLRequest(url: url ?? service.homeURL))
+        WebHostContainer.shared.add(view, size: service.viewport)
+        view.load(Self.request(url ?? service.homeURL))
         isLoading = true
+    }
+
+    private static func request(_ url: URL) -> URLRequest {
+        URLRequest(url: url, cachePolicy: .useProtocolCachePolicy, timeoutInterval: 30)
     }
 
     // MARK: Lifecycle
 
-    func start() { active = true }
+    func start() {
+        active = true
+        WebFramePump.shared.register(self)
+    }
 
     func stop() {
         active = false
+        WebFramePump.shared.unregister(self)
+        webView.pauseAllMediaPlayback(completionHandler: nil)
         webView.stopLoading()
         webView.navigationDelegate = nil
         webView.uiDelegate = nil
         WebHostContainer.shared.remove(webView)
     }
 
-    // MARK: Frame pump
+    // MARK: 120 Hz tick — touch only (no capture work here)
 
     func tick(now: CFTimeInterval, isFocused: Bool) {
+        self.isFocused = isFocused
+        let dt = lastTickTime == 0 ? 1.0 / 120.0 : min(max(now - lastTickTime, 0), 0.05)
+        lastTickTime = now
         guard active else { return }
+        flushScroll(dt: dt)
+        flushDrag()
+    }
 
+    // MARK: 30 Hz pump — capture
+
+    /// Called by `WebFramePump` on its own 30 Hz clock.
+    func pump(now: CFTimeInterval) {
+        guard active else { return }
         if now - lastVideoPoll > 1.5 {
             lastVideoPoll = now
             pollVideoState()
@@ -98,99 +151,267 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
             lastGainApply = now
             applyGain()
         }
-
         let governor = ThermalGovernor.shared
-        let interval: CFTimeInterval = 1.0 / (isFocused ? governor.focusedWebFPS : governor.backgroundWebFPS)
-        let renderScale = isFocused ? 2.0 : 2.0 * governor.inactiveResolutionScale
-        guard now - lastSnapshot >= interval, !snapshotInFlight else { return }
-        lastSnapshot = now
-        snapshotInFlight = true
+        let fps = max(isFocused ? governor.focusedWebFPS : governor.backgroundWebFPS, 1)
+        guard !captureInFlight, !texture.isUploading, now - lastCapture >= 0.92 / fps else { return }
+        lastCapture = now
+        capture(resolution: isFocused ? 1.0 : governor.inactiveResolutionScale)
+    }
 
+    private func capture(resolution: Double) {
         if videoPlaying {
-            // Hardware video layers are only captured by drawHierarchy.
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = CGFloat(renderScale)
-            format.opaque = true
-            let renderer = UIGraphicsImageRenderer(size: viewport, format: format)
+            // Hardware-decoded video layers only appear in a render-server capture; 1× CSS size keeps it cheap.
+            let scale = CGFloat(max(resolution, 0.35))
+            if videoRenderer == nil || videoRendererScale != scale {
+                let format = UIGraphicsImageRendererFormat()
+                format.scale = scale
+                format.opaque = true
+                format.preferredRange = .standard
+                videoRenderer = UIGraphicsImageRenderer(size: viewport, format: format)
+                videoRendererScale = scale
+            }
+            guard let renderer = videoRenderer else { return }
+            let bounds = CGRect(origin: .zero, size: viewport)
+            let view = webView
             let image = renderer.image { _ in
-                webView.drawHierarchy(in: CGRect(origin: .zero, size: viewport), afterScreenUpdates: false)
+                _ = view.drawHierarchy(in: bounds, afterScreenUpdates: false)
             }
             if let cg = image.cgImage { texture.present(cgImage: cg) }
-            snapshotInFlight = false
             return
         }
 
+        captureInFlight = true
         let config = WKSnapshotConfiguration()
+        config.afterScreenUpdates = true
         let screenScale = max(webView.traitCollection.displayScale, 1)
-        config.snapshotWidth = NSNumber(value: Double(viewport.width) * renderScale / Double(screenScale))
-        config.afterScreenUpdates = false
-        Task { [weak self] in
-            guard let self else { return }
-            defer { self.snapshotInFlight = false }
-            if let image = try? await self.webView.takeSnapshot(configuration: config), let cg = image.cgImage {
-                self.texture.present(cgImage: cg)
+        config.snapshotWidth = NSNumber(value: Double(texture.pixelWidth) * resolution / Double(screenScale))
+        webView.takeSnapshot(with: config) { [weak self] image, _ in
+            let frame = image?.cgImage.map { UncheckedBox($0) }
+            Task { @MainActor in
+                guard let self else { return }
+                self.captureInFlight = false
+                if let frame { self.texture.present(cgImage: frame.value) }
             }
         }
     }
 
     private func pollVideoState() {
-        let script = "(function(){var v=document.querySelector('video');return !!(v&&!v.paused&&!v.ended&&v.readyState>2);})()"
+        let script = """
+        (function(){var v=document.querySelectorAll('video');for(var i=0;i<v.length;i++){var e=v[i];
+        if(!e.paused&&!e.ended&&e.readyState>2&&e.offsetWidth>0)return true;}return false;})()
+        """
         webView.evaluateJavaScript(script) { [weak self] result, _ in
             let playing = (result as? Bool) ?? false
             Task { @MainActor in self?.videoPlaying = playing }
         }
     }
 
-    // MARK: Pointer input
+    // MARK: Direct touch (3D hit → page coordinates)
 
     func pointerBegan(u: Float, v: Float) {
-        downU = u; downV = v; lastU = u; lastV = v
+        pointerToken &+= 1
+        pointerDown = true
+        downU = u; downV = v
+        lastU = u; lastV = v
         downTime = CACurrentMediaTime()
+        lastMoveTime = downTime
         moved = false
+        velocity = .zero
+        pendingScroll = .zero
+        dragStarted = false
+        dragPending = false
+        scrollTarget = .unknown
+        probeScrollTarget(u: u, v: v, token: pointerToken)
     }
 
     func pointerMoved(u: Float, v: Float) {
-        let slop: Float = 0.018
+        guard pointerDown else { return }
+        let slop: Float = 0.012
         if !moved, abs(u - downU) > slop || abs(v - downV) > slop { moved = true }
         guard moved else { return }
-        scroll(dx: lastU - u, dy: lastV - v)
+        let now = CACurrentMediaTime()
+        let dx = CGFloat(lastU - u) * webView.bounds.width
+        let dy = CGFloat(lastV - v) * webView.bounds.height
         lastU = u; lastV = v
+        if scrollTarget == .drag {
+            dragPending = true
+            return
+        }
+        pendingScroll.x += dx
+        pendingScroll.y += dy
+        let dt = max(now - lastMoveTime, 1.0 / 240.0)
+        let k = CGFloat(min(dt / 0.05, 1))
+        velocity.x += (dx / CGFloat(dt) - velocity.x) * k
+        velocity.y += (dy / CGFloat(dt) - velocity.y) * k
+        lastMoveTime = now
     }
 
     func pointerEnded(u: Float, v: Float, cancelled: Bool) {
-        guard !cancelled, !moved, CACurrentMediaTime() - downTime < 0.6 else { return }
+        guard pointerDown else { return }
+        pointerDown = false
+        if moved {
+            if scrollTarget == .drag {
+                if dragStarted { sendDrag("up", u: lastU, v: lastV) }
+                dragStarted = false
+                dragPending = false
+                velocity = .zero
+            } else if CACurrentMediaTime() - lastMoveTime > 0.08 {
+                velocity = .zero          // finger rested before lifting: no fling
+            }
+            return
+        }
+        velocity = .zero
+        guard !cancelled, CACurrentMediaTime() - downTime < 1.0 else { return }
         click(u: u, v: v)
     }
 
     func scroll(dx: Float, dy: Float) {
-        let px = Double(dx) * Double(viewport.width)
-        let py = Double(dy) * Double(viewport.height)
-        let x = Double(lastU) * Double(viewport.width)
-        let y = Double(lastV) * Double(viewport.height)
-        let js = """
-        (function(x,y,dx,dy){var el=document.elementFromPoint(x,y);
-        while(el&&el!==document.body&&el!==document.documentElement){
-          var s=getComputedStyle(el);
-          if(/(auto|scroll)/.test(s.overflowY)&&el.scrollHeight>el.clientHeight+1&&dy!==0){el.scrollBy(dx,dy);return;}
-          if(/(auto|scroll)/.test(s.overflowX)&&el.scrollWidth>el.clientWidth+1&&dx!==0){el.scrollBy(dx,dy);return;}
-          el=el.parentElement;}
-        window.scrollBy(dx,dy);})(\(x),\(y),\(px),\(py))
-        """
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        pendingScroll.x += CGFloat(dx) * webView.bounds.width
+        pendingScroll.y += CGFloat(dy) * webView.bounds.height
+        if scrollTarget == .unknown, !pointerDown { scrollTarget = .element }
     }
 
-    private func click(u: Float, v: Float) {
-        let x = Double(u) * Double(viewport.width)
-        let y = Double(v) * Double(viewport.height)
+    /// Finds what a drag at (u, v) should move: an inner scroll container, the document, or (maps, canvases)
+    /// nothing scrollable at all — then the drag is forwarded as pointer events.
+    private func probeScrollTarget(u: Float, v: Float, token: Int) {
         let js = """
-        (function(x,y){var el=document.elementFromPoint(x,y);if(!el)return;
-        var o={bubbles:true,cancelable:true,view:window,clientX:x,clientY:y,button:0};
-        ['pointerdown','mousedown','pointerup','mouseup','click'].forEach(function(t){
-          var e=(t.indexOf('pointer')===0&&window.PointerEvent)?new PointerEvent(t,o):new MouseEvent(t,o);
-          el.dispatchEvent(e);});
-        if(el.focus){el.focus();}})(\(x),\(y))
+        (function(u,v){var vv=window.visualViewport;
+        var x=vv?(vv.offsetLeft+u*vv.width):u*window.innerWidth;var y=vv?(vv.offsetTop+v*vv.height):v*window.innerHeight;
+        var el=document.elementFromPoint(x,y);
+        while(el&&el!==document.body&&el!==document.documentElement){var s=getComputedStyle(el);
+        if((/(auto|scroll|overlay)/.test(s.overflowY)&&el.scrollHeight>el.clientHeight+1)||
+           (/(auto|scroll|overlay)/.test(s.overflowX)&&el.scrollWidth>el.clientWidth+1)){window.__sosScroll=el;return 'element';}
+        el=el.parentElement;}
+        window.__sosScroll=null;var se=document.scrollingElement||document.documentElement;
+        if(se&&(se.scrollHeight>se.clientHeight+1||se.scrollWidth>se.clientWidth+1))return 'document';
+        return 'drag';})(\(Double(u)),\(Double(v)))
         """
-        webView.evaluateJavaScript(js, completionHandler: nil)
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            let kind = (result as? String) ?? "document"
+            Task { @MainActor in self?.applyProbe(kind, token: token) }
+        }
+    }
+
+    private func applyProbe(_ kind: String, token: Int) {
+        guard token == pointerToken else { return }
+        switch kind {
+        case "element": scrollTarget = .element
+        case "drag":
+            scrollTarget = .drag
+            pendingScroll = .zero
+            velocity = .zero
+            if moved, pointerDown { dragPending = true }
+        default: scrollTarget = .document
+        }
+    }
+
+    private func flushScroll(dt: CFTimeInterval) {
+        if !pointerDown, velocity != .zero {
+            pendingScroll.x += velocity.x * CGFloat(dt)
+            pendingScroll.y += velocity.y * CGFloat(dt)
+            let decay = CGFloat(exp(-4.0 * dt))
+            velocity.x *= decay
+            velocity.y *= decay
+            if hypot(velocity.x, velocity.y) < 20 { velocity = .zero }
+        }
+        guard pendingScroll != .zero else { return }
+        switch scrollTarget {
+        case .unknown:
+            return                                       // wait for the probe (a few ms)
+        case .drag:
+            pendingScroll = .zero
+        case .document:
+            let sv = webView.scrollView
+            let inset = sv.adjustedContentInset
+            let maxX = max(-inset.left, sv.contentSize.width - sv.bounds.width + inset.right)
+            let maxY = max(-inset.top, sv.contentSize.height - sv.bounds.height + inset.bottom)
+            var offset = sv.contentOffset
+            offset.x = (offset.x + pendingScroll.x).clamped(to: -inset.left...maxX)
+            offset.y = (offset.y + pendingScroll.y).clamped(to: -inset.top...maxY)
+            pendingScroll = .zero
+            if offset != sv.contentOffset {
+                sv.setContentOffset(offset, animated: false)
+            } else if !pointerDown {
+                velocity = .zero                         // reached the end of the page
+            }
+        case .element:
+            guard !scrollJSInFlight else { return }
+            let zoom = max(webView.scrollView.zoomScale, 0.01)
+            let dx = Double(pendingScroll.x / zoom)
+            let dy = Double(pendingScroll.y / zoom)
+            pendingScroll = .zero
+            scrollJSInFlight = true
+            let js = "(function(dx,dy){var t=window.__sosScroll;if(t&&t.isConnected){t.scrollBy(dx,dy);}else{window.scrollBy(dx,dy);}})(\(dx),\(dy))"
+            webView.evaluateJavaScript(js) { [weak self] _, _ in
+                Task { @MainActor in self?.scrollJSInFlight = false }
+            }
+        }
+    }
+
+    private func flushDrag() {
+        guard scrollTarget == .drag, moved else { return }
+        if !dragStarted, pointerDown {
+            dragStarted = true
+            sendDrag("down", u: downU, v: downV)
+        }
+        guard dragStarted, dragPending, !dragJSInFlight else { return }
+        dragPending = false
+        dragJSInFlight = true
+        sendDrag("move", u: lastU, v: lastV) { [weak self] in self?.dragJSInFlight = false }
+    }
+
+    /// Synthetic pointer + mouse drag (pans Google Maps and other canvas / drag surfaces).
+    private func sendDrag(_ phase: String, u: Float, v: Float, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        let js = """
+        (function(t,u,v){var vv=window.visualViewport;
+        var x=vv?(vv.offsetLeft+u*vv.width):u*window.innerWidth;var y=vv?(vv.offsetTop+v*vv.height):v*window.innerHeight;
+        var el=(t==='down')?document.elementFromPoint(x,y):(window.__sosDrag||document.elementFromPoint(x,y));
+        if(!el)return;if(t==='down')window.__sosDrag=el;
+        var o={bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,screenX:x,screenY:y,
+        button:0,buttons:(t==='up'?0:1),pointerId:1,pointerType:'mouse',isPrimary:true};
+        var names={down:['pointerdown','mousedown'],move:['pointermove','mousemove'],up:['pointerup','mouseup']}[t];
+        try{el.dispatchEvent(new (window.PointerEvent||MouseEvent)(names[0],o));}catch(e){}
+        el.dispatchEvent(new MouseEvent(names[1],o));
+        if(t==='up')window.__sosDrag=null;})('\(phase)',\(Double(u)),\(Double(v)))
+        """
+        webView.evaluateJavaScript(js) { _, _ in
+            guard let completion else { return }
+            Task { @MainActor in completion() }
+        }
+    }
+
+    /// Tap: pointer / mouse / click sequence at the touched CSS point; reports whether a text field took focus.
+    private func click(u: Float, v: Float) {
+        let js = """
+        (function(u,v){var vv=window.visualViewport;
+        var x=vv?(vv.offsetLeft+u*vv.width):u*window.innerWidth;var y=vv?(vv.offsetTop+v*vv.height):v*window.innerHeight;
+        var el=document.elementFromPoint(x,y);if(!el)return false;
+        var o={bubbles:true,cancelable:true,composed:true,view:window,clientX:x,clientY:y,screenX:x,screenY:y,
+        button:0,buttons:1,pointerId:1,pointerType:'touch',isPrimary:true};
+        var P=window.PointerEvent||MouseEvent;
+        try{el.dispatchEvent(new P('pointerdown',o));}catch(e){}
+        el.dispatchEvent(new MouseEvent('mousedown',o));
+        o.buttons=0;
+        try{el.dispatchEvent(new P('pointerup',o));}catch(e){}
+        el.dispatchEvent(new MouseEvent('mouseup',o));
+        var field=el.closest?el.closest('input,textarea,[contenteditable],[role="textbox"]'):null;
+        if(field&&field.focus){field.focus();}
+        el.dispatchEvent(new MouseEvent('click',o));
+        function editable(e){if(!e)return false;if(e.isContentEditable)return true;
+        var t=(e.tagName||'').toLowerCase();if(e.disabled||e.readOnly)return false;
+        if(t==='textarea')return true;
+        if(t==='input'){var ty=(e.getAttribute('type')||'text').toLowerCase();
+        return ['text','search','email','url','tel','password','number'].indexOf(ty)>=0;}
+        return !!(e.getAttribute&&e.getAttribute('role')==='textbox');}
+        return editable(document.activeElement)||editable(field);})(\(Double(u)),\(Double(v)))
+        """
+        webView.evaluateJavaScript(js) { [weak self] result, _ in
+            let editable = (result as? Bool) ?? false
+            Task { @MainActor in
+                guard let self else { return }
+                self.onTextFieldTap?(self, editable)
+            }
+        }
     }
 
     // MARK: Controls
@@ -200,7 +421,7 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         case .back: if webView.canGoBack { webView.goBack() }
         case .forward: if webView.canGoForward { webView.goForward() }
         case .reload:
-            if webView.url != nil { webView.reload() } else { webView.load(URLRequest(url: service.homeURL)) }
+            if webView.url != nil { webView.reload() } else { webView.load(Self.request(service.homeURL)) }
         default: break
         }
     }
@@ -209,21 +430,23 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         if let url = URL(string: trimmed), url.scheme == "http" || url.scheme == "https" {
-            webView.load(URLRequest(url: url))
+            webView.load(Self.request(url))
         } else if trimmed.contains("."), !trimmed.contains(" "), let url = URL(string: "https://" + trimmed) {
-            webView.load(URLRequest(url: url))
+            webView.load(Self.request(url))
         } else {
             let q = trimmed.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? trimmed
-            if let url = URL(string: "https://www.google.com/search?q=\(q)") { webView.load(URLRequest(url: url)) }
+            if let url = URL(string: "https://www.google.com/search?q=\(q)") { webView.load(Self.request(url)) }
         }
     }
 
-    /// Types text into the page's focused element.
+    /// Types text into the page's focused element (inputs, textareas and rich editors such as ChatGPT /
+    /// WhatsApp, which only react to real editing commands).
     func insertText(_ text: String) {
         guard let data = try? JSONEncoder().encode(text), let literal = String(data: data, encoding: .utf8) else { return }
         let js = """
         (function(t){var el=document.activeElement;if(!el)return;
-        if(el.isContentEditable){document.execCommand('insertText',false,t);return;}
+        try{if(document.execCommand&&document.execCommand('insertText',false,t))return;}catch(e){}
+        if(el.isContentEditable)return;
         var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
         var d=Object.getOwnPropertyDescriptor(proto,'value');if(!d||!d.set)return;
         d.set.call(el,(el.value||'')+t);
@@ -233,16 +456,21 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     }
 
     func pressKey(_ key: String) {
+        let code = key == "Enter" ? 13 : (key == "Backspace" ? 8 : 0)
         let js = """
-        (function(k){var el=document.activeElement||document.body;
+        (function(k,c){var el=document.activeElement||document.body;
+        if(k==='Backspace'){try{if(document.execCommand&&document.execCommand('delete',false))return;}catch(e){}
+          if('value' in el&&!el.isContentEditable){
+            var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
+            var d=Object.getOwnPropertyDescriptor(proto,'value');
+            if(d&&d.set){d.set.call(el,(el.value||'').slice(0,-1));el.dispatchEvent(new Event('input',{bubbles:true}));}}
+          return;}
+        var handled=false;
         ['keydown','keypress','keyup'].forEach(function(t){
-          el.dispatchEvent(new KeyboardEvent(t,{key:k,code:k,bubbles:true,cancelable:true}));});
-        if(k==='Enter'&&el.form){if(el.form.requestSubmit){el.form.requestSubmit();}else{el.form.submit();}}
-        if(k==='Backspace'&&'value' in el&&!el.isContentEditable){
-          var proto=el.tagName==='TEXTAREA'?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;
-          var d=Object.getOwnPropertyDescriptor(proto,'value');
-          if(d&&d.set){d.set.call(el,(el.value||'').slice(0,-1));el.dispatchEvent(new Event('input',{bubbles:true}));}}
-        })('\(key)')
+          var e=new KeyboardEvent(t,{key:k,code:k,keyCode:c,which:c,bubbles:true,cancelable:true});
+          if(!el.dispatchEvent(e))handled=true;});
+        if(k==='Enter'&&!handled&&el.form){if(el.form.requestSubmit){el.form.requestSubmit();}else{el.form.submit();}}
+        })('\(key)',\(code))
         """
         webView.evaluateJavaScript(js, completionHandler: nil)
     }
@@ -295,7 +523,7 @@ final class WebWindowContent: NSObject, WindowContent, WKNavigationDelegate, WKU
     func webView(_ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
                  for navigationAction: WKNavigationAction, windowFeatures: WKWindowFeatures) -> WKWebView? {
         if navigationAction.targetFrame == nil, let url = navigationAction.request.url {
-            webView.load(URLRequest(url: url))
+            webView.load(Self.request(url))
         }
         return nil
     }

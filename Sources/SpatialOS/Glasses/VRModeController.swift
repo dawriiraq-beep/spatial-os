@@ -3,8 +3,10 @@ import Observation
 import UIKit
 
 /// Stereoscopic VR headset mode: the iPhone sits in a phone-in-headset viewer. The scene is rendered
-/// side-by-side (one ARView per eye) with head tracking from ARKit, camera passthrough faded by the
-/// Immersion Dial, person/hand segmentation on top, IPD calibration (55–72 mm) and lens correction.
+/// side-by-side (one ARView per eye) with roll-free head tracking, IPD calibration (55–72 mm), lens
+/// correction and an "Exit VR" capsule in both eyes. The ARKit camera / LiDAR are switched off inside the
+/// headset (head pose comes from the gyroscope, the backdrop is a 360° world) to keep the phone cool;
+/// `process(frame:)` only runs if a caller re-enables passthrough while ARKit is still running.
 @MainActor
 @Observable
 final class VRModeController {
@@ -44,7 +46,8 @@ final class VRModeController {
     func start() -> ExternalDisplayController {
         let c = ExternalDisplayController()
         c.stereoSideBySide = true
-        c.passthroughEnabled = true
+        c.passthroughEnabled = false
+        c.showsHeadsetChrome = true
         c.followsFullPose = true
         c.verticalFieldOfView = 85
         c.eyeSeparation = Float(ipdMillimeters) / 1000

@@ -255,21 +255,24 @@ enum PanelRenderer {
     }
 }
 
-// MARK: Look-down Dock (VR) — colourful circular app icons in the 3D scene
+// MARK: Look-down mini Dock (VR) — compact glass capsule of SF Symbol glyphs in the 3D scene
 
 enum DockLayout {
-    static let canvas = CGSize(width: 960, height: 170)
-    static let items: [(id: String, symbol: String, label: String, color: Color)] = [
-        ("open:youtube", "play.rectangle.fill", "YouTube", Color(red: 0.9, green: 0.1, blue: 0.1)),
-        ("open:instagram", "camera.circle.fill", "Instagram", Color(red: 0.85, green: 0.25, blue: 0.5)),
-        ("open:tiktok", "music.note", "TikTok", Color(red: 0.1, green: 0.1, blue: 0.14)),
-        ("open:x", "at", "X", Color(red: 0.15, green: 0.15, blue: 0.18)),
-        ("open:browser", "safari.fill", "Browser", Color(red: 0.2, green: 0.5, blue: 0.95)),
-        ("open:chatgpt", "sparkles", "ChatGPT", Color(red: 0.1, green: 0.6, blue: 0.5)),
-        ("open:whatsapp", "message.fill", "WhatsApp", Color(red: 0.15, green: 0.75, blue: 0.35)),
-        ("apps", "circle.grid.3x3.fill", "Apps", Color(red: 0.55, green: 0.35, blue: 0.9)),
-        ("ipd", "eyeglasses", "IPD", Color(red: 0.95, green: 0.6, blue: 0.2))
-    ]
+    static let canvas = CGSize(width: 1000, height: 160)
+    /// Physical size (same aspect as the canvas): a compact capsule, ~6 cm per item.
+    static let panelSize = SIMD2<Float>(0.62, 0.0992)
+    static let items: [(id: String, symbol: String, label: String, tint: Color)] = {
+        func tint(_ s: WebService) -> Color { Color(red: s.tint.x, green: s.tint.y, blue: s.tint.z) }
+        let services: [WebService] = [.youtube, .instagram, .tiktok, .x, .chatgpt, .whatsapp]
+        var result: [(id: String, symbol: String, label: String, tint: Color)] = services.map { service in
+            (id: "open:\(service.rawValue)", symbol: service.symbol, label: service.title, tint: tint(service))
+        }
+        result.append((id: "apps", symbol: "square.grid.2x2.fill", label: "Apps", tint: Color(red: 0.7, green: 0.6, blue: 1.0)))
+        result.append((id: "control", symbol: "switch.2", label: "Control", tint: Color(red: 0.6, green: 0.85, blue: 1.0)))
+        result.append((id: "ipd", symbol: "eyeglasses", label: "IPD", tint: Color(red: 1.0, green: 0.75, blue: 0.4)))
+        result.append((id: "exit", symbol: "xmark.circle.fill", label: "Exit VR", tint: Color(red: 1.0, green: 0.45, blue: 0.45)))
+        return result
+    }()
 
     static func buttons() -> [PanelButton] {
         let w = canvas.width / CGFloat(items.count)
@@ -280,20 +283,33 @@ enum DockLayout {
 }
 
 struct DockArtwork: View {
+    /// Button id under the gaze reticle (soft glow).
+    var highlight: String?
+
     var body: some View {
         let c = DockLayout.canvas
         let w = c.width / CGFloat(DockLayout.items.count)
         ZStack {
             ForEach(Array(DockLayout.items.enumerated()), id: \.offset) { index, item in
-                VStack(spacing: 8) {
+                let selected = highlight == item.id
+                VStack(spacing: 6) {
                     Image(systemName: item.symbol)
-                        .font(.system(size: 40, weight: .semibold))
-                        .frame(width: 92, height: 92)
-                        .background(Circle().fill(LinearGradient(colors: [item.color.opacity(0.95), item.color.opacity(0.65)],
-                                                                 startPoint: .topLeading, endPoint: .bottomTrailing)))
-                        .overlay(Circle().stroke(Color.white.opacity(0.45), lineWidth: 1.5))
-                    Text(item.label).font(.system(size: 20, weight: .medium, design: .rounded))
+                        .font(.system(size: 34, weight: .semibold))
+                        .symbolRenderingMode(.hierarchical)
+                        .foregroundStyle(LinearGradient(colors: [.white, .white.opacity(0.75)], startPoint: .top, endPoint: .bottom))
+                        .frame(width: 74, height: 74)
+                        .background(Circle().fill(LinearGradient(
+                            colors: [item.tint.opacity(selected ? 0.55 : 0.28), Color.white.opacity(selected ? 0.18 : 0.06)],
+                            startPoint: .topLeading, endPoint: .bottomTrailing)))
+                        .overlay(Circle().stroke(Color.white.opacity(selected ? 0.9 : 0.35), lineWidth: selected ? 2.5 : 1))
+                        .shadow(color: selected ? item.tint.opacity(0.9) : .clear, radius: selected ? 14 : 0)
+                        .scaleEffect(selected ? 1.1 : 1)
+                    Text(item.label)
+                        .font(.system(size: 17, weight: .medium, design: .rounded))
+                        .lineLimit(1)
+                        .opacity(selected ? 1 : 0.8)
                 }
+                .frame(width: w)
                 .position(x: (CGFloat(index) + 0.5) * w, y: c.height / 2)
             }
         }

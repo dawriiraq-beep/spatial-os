@@ -3,6 +3,13 @@ import SwiftUI
 import UIKit
 
 /// The AR camera + RealityKit scene (LiDAR mesh occlusion, grounding shadows, environment reflections).
+///
+/// Touch model (120 Hz, raycast every touch event):
+///  • one finger on a window's glass → direct touch into the page (tap = click, swipe = scroll / pan);
+///  • one finger on the white grab pill → move the window (spring-damped);
+///  • one finger on a corner → resize;
+///  • two-finger pinch anywhere over a window → scale that window;
+///  • double-tap the grab pill → curved cinema screen.
 struct SpatialRenderView: UIViewRepresentable {
     let model: AppModel
 
@@ -11,6 +18,7 @@ struct SpatialRenderView: UIViewRepresentable {
     func makeUIView(context: Context) -> ARView {
         let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
         arView.backgroundColor = .black
+        arView.isMultipleTouchEnabled = true
         model.attach(arView: arView)
 
         let c = context.coordinator
@@ -18,17 +26,17 @@ struct SpatialRenderView: UIViewRepresentable {
         press.minimumPressDuration = 0
         press.allowableMovement = .greatestFiniteMagnitude
         press.numberOfTouchesRequired = 1
+        press.delaysTouchesBegan = false
+        press.cancelsTouchesInView = false
 
         let doubleTap = UITapGestureRecognizer(target: c, action: #selector(Coordinator.handleDoubleTap(_:)))
         doubleTap.numberOfTapsRequired = 2
+        doubleTap.delaysTouchesEnded = false
+        doubleTap.cancelsTouchesInView = false
 
         let pinch = UIPinchGestureRecognizer(target: c, action: #selector(Coordinator.handlePinch(_:)))
 
-        let push = UIPanGestureRecognizer(target: c, action: #selector(Coordinator.handlePush(_:)))
-        push.minimumNumberOfTouches = 2
-        push.maximumNumberOfTouches = 2
-
-        for g in [press, doubleTap, pinch, push] as [UIGestureRecognizer] {
+        for g in [press, doubleTap, pinch] as [UIGestureRecognizer] {
             g.delegate = c
             arView.addGestureRecognizer(g)
         }
@@ -72,6 +80,7 @@ struct SpatialRenderView: UIViewRepresentable {
             model.touchDoubleTap(screenPoint: g.location(in: g.view))
         }
 
+        /// Two-finger pinch scales the window under the fingers (spring-smoothed by the window manager).
         @objc func handlePinch(_ g: UIPinchGestureRecognizer) {
             switch g.state {
             case .began:
@@ -79,20 +88,16 @@ struct SpatialRenderView: UIViewRepresentable {
                     model.pointerEnded(screenPoint: g.location(in: g.view), cancelled: true)
                     touchActive = false
                 }
+                model.pinchBegan(screenPoint: g.location(in: g.view))
+                g.scale = 1
             case .changed:
                 model.touchPinch(delta: g.scale)
                 g.scale = 1
+            case .ended, .cancelled, .failed:
+                model.pinchEnded()
             default:
                 break
             }
-        }
-
-        /// Two-finger vertical drag pushes the focused window away (up) or pulls it closer (down).
-        @objc func handlePush(_ g: UIPanGestureRecognizer) {
-            guard g.state == .changed else { return }
-            let t = g.translation(in: g.view)
-            g.setTranslation(.zero, in: g.view)
-            model.touchPush(delta: t.y)
         }
     }
 }

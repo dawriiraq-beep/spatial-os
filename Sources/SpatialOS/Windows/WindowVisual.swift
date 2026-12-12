@@ -8,6 +8,8 @@ final class WindowVisual {
     let windowID: UUID
     let root = Entity()
     private let panel = ModelEntity()
+    /// Extruded glass pane behind the content (real 3D thickness; hidden for the curved cinema screen).
+    private let slab = ModelEntity()
     private let bar = ModelEntity()
     private let grab = ModelEntity()
     private var grabMaterial: CustomMaterial
@@ -48,6 +50,11 @@ final class WindowVisual {
         }
         panel.components.set(ModelSortGroupComponent(group: sortGroup, order: 0))
         bar.components.set(ModelSortGroupComponent(group: sortGroup, order: 1))
+        slab.name = "slab"
+        slab.model = ModelComponent(mesh: try Self.slabMesh(for: window.geometry), materials: [GlassMaterial.makeSlab()])
+        slab.components.set(ModelSortGroupComponent(group: sortGroup, order: -1))
+        slab.isEnabled = !window.geometry.isCurved
+        root.addChild(slab)
         root.addChild(panel)
         root.addChild(bar)
         root.addChild(grab)
@@ -75,6 +82,12 @@ final class WindowVisual {
             if let mesh = try? window.geometry.makeMesh() {
                 panel.model?.mesh = mesh
             }
+            if window.geometry.isCurved {
+                slab.isEnabled = false
+            } else if let mesh = try? Self.slabMesh(for: window.geometry) {
+                slab.model?.mesh = mesh
+                slab.isEnabled = true
+            }
             bar.position = window.barLocalCenter
             grab.position = window.grabLocalCenter
             appliedPanelParams = SIMD4<Float>(repeating: -999)
@@ -98,6 +111,11 @@ final class WindowVisual {
             barMaterial.custom.value = barParams
             bar.model?.materials = [barMaterial]
         }
+    }
+
+    /// Slab for the flat footprint of `geometry` (the curved cinema screen never shows it).
+    private static func slabMesh(for geometry: WindowGeometry) throws -> MeshResource {
+        try GlassSlabMesh.make(width: geometry.width, height: geometry.height)
     }
 
     private static func differs(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> Bool {

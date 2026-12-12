@@ -17,6 +17,8 @@ final class SpatialPanel {
     let geometry: WindowGeometry
     /// Minimum seconds between artwork re-renders (keyboards need quick hover feedback).
     var minRenderInterval: CFTimeInterval = 0.2
+    /// Glass corner radius in panel-height units (0 = default, 0.5 = capsule).
+    var cornerRadius: Float = 0
     var position = SIMD3<Float>.zero
     var orientation = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
     /// 0…1 fade; panels below 0.3 are not interactive.
@@ -70,7 +72,8 @@ final class PanelVisual {
     init(panel: SpatialPanel, sortGroup: ModelSortGroup) throws {
         // The first artwork may not exist yet; a 1×1 live texture stands in until it does.
         let placeholder = try LiveTexture(width: 16, height: 16)
-        material = try GlassMaterial.makePanel(texture: placeholder.resource, aspect: panel.aspect)
+        material = try GlassMaterial.makePanel(texture: placeholder.resource, aspect: panel.aspect,
+                                               cornerRadius: panel.cornerRadius)
         surface.model = ModelComponent(
             mesh: try panel.geometry.makeMesh(),
             materials: [material])
@@ -89,8 +92,10 @@ final class PanelVisual {
             material.custom.texture = .init(resource)
             appliedParams = SIMD4<Float>(repeating: -999)
         }
-        let params = GlassMaterial.panelParameters(glow: panel.hoverGlow, opacity: panel.opacity, aspect: panel.aspect)
-        if abs(params.x - appliedParams.x) > 0.004 || abs(params.y - appliedParams.y) > 0.004 || params.w != appliedParams.w {
+        let params = GlassMaterial.panelParameters(glow: panel.hoverGlow, opacity: panel.opacity, aspect: panel.aspect,
+                                                   cornerRadius: panel.cornerRadius)
+        if abs(params.x - appliedParams.x) > 0.004 || abs(params.y - appliedParams.y) > 0.004
+            || params.z != appliedParams.z || params.w != appliedParams.w {
             appliedParams = params
             material.custom.value = params
         }

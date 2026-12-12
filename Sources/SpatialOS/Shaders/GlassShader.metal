@@ -57,11 +57,14 @@ void glassSurface(realitykit::surface_parameters params)
     float focus   = clamp(cp.x, 0.0, 1.0);
     float ambient = clamp(cp.y, 0.0, 2.0);
     float warmth  = clamp(cp.z, -1.0, 1.0);
-    // w > 50  → floating panel (aspect = w - 100, opacity in y); w < 0 → control bar; else window.
+    // w > 50  → floating panel (aspect = w - 100, opacity in y, corner radius in z);
+    // w < 0 → control bar; else window.
     bool  isPanel = cp.w > 50.0;
     bool  isBar   = cp.w < 0.0 || isPanel;
     float panelOpacity = isPanel ? clamp(cp.y, 0.0, 1.0) : 1.0;
-    if (isPanel) { ambient = 1.0; }
+    // Panels carry their corner radius (height units, 0.5 = capsule) in z instead of a room warmth.
+    float panelRadius = (isPanel && cp.z > 0.001f) ? clamp(cp.z, 0.0f, 0.5f) : 0.06f;
+    if (isPanel) { ambient = 1.0; warmth = 0.0; }
     float aspect  = max(isPanel ? (cp.w - 100.0) : abs(cp.w), 0.1);
     float time    = params.uniforms().time();
 
@@ -72,7 +75,7 @@ void glassSurface(realitykit::surface_parameters params)
     // Normalised panel space: height == 1, width == aspect.
     float2 p = (tuv - 0.5) * float2(aspect, 1.0);
     float2 half_size = float2(aspect, 1.0) * 0.5;
-    float radius = isPanel ? 0.06 : (isBar ? 0.5 : 0.075);   // soft ~32 pt corners
+    float radius = isPanel ? panelRadius : (isBar ? 0.5 : 0.075);   // soft ~32 pt corners
     float d = sdRoundedBox(p, half_size, radius);
 
     // Antialiased silhouette.
