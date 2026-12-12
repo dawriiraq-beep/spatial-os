@@ -90,12 +90,13 @@ final class MotionHeadTracker {
     }
 
     /// Re-anchors the rotation to an ARKit camera transform (called every frame while ARKit tracks normally, so a
-    /// tracking loss continues from the last good pose). Waits for a stable sample if none has arrived yet.
+    /// tracking loss continues from the last good pose). Pairs it with the newest gyro sample once the gyro has
+    /// produced a stable anchor; before that the anchor still waits for a stable reading.
     func rebase(to arTransform: simd_float4x4) {
         baseAR = simd_normalize(simd_quatf(arTransform))
         position = arTransform.translation
         yawCorrection = Self.identity
-        baseMotion = latestMotion
+        if baseMotion != nil, let latest = latestMotion { baseMotion = latest }
         smoothed = baseAR
         pose = arTransform
     }
@@ -141,18 +142,22 @@ final class MotionHeadTracker {
     private func ingest(_ raw: simd_quatf) {
         guard isRunning, Self.isValid(raw) else { return }
         let sample = simd_normalize(raw)
-        // Stable = two consecutive samples less than ~6° apart (1/60 s): rejects the unsettled first readings
-        // after start and any glitch; a real head turn (< 6 rad/s) always passes.
-        if let previous = previousSample, Self.angle(between: previous, and: sample) < 0.1 {
-            stableSamples = min(stableSamples + 1, 1000)
-        } else {
-            stableSamples = 0
-        }
-        previousSample = sample
-        guard stableSamples >= 2 else { return }
         latestMotion = sample
         guard let base = baseMotion else {
-            baseMotion = sample             // first valid, stable sample after an anchor request
+            // Anchor only on a stable reading: three consecutive samples, each < ~6° from the previous one
+            // (rejects the unsettled first readings after start). Once anchored, every valid sample is used —
+            // a fast head turn is never dropped.
+            if let previous = previousSample, Self.angle(between: previous, and: sample) < 0.1 {
+                stableSamples += 1
+            } else {
+                stableSamples = 0
+            }
+            previousSample = sample
+            if stableSamples >= 2 {
+                baseMotion = sample
+                previousSample = nil
+                stableSamples = 0
+            }
             return
         }
         // Device-frame rotation since the anchor, conjugated into the camera frame, applied to the anchor pose.

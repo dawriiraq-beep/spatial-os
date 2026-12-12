@@ -95,6 +95,11 @@ final class AppModel {
     /// Blend from the gyro pose back onto ARKit's when tracking recovers (no jump): start pose and progress 0…1.
     @ObservationIgnored private var recoverFrom: simd_float4x4?
     @ObservationIgnored private var recoverProgress: Float = 1
+    /// While the gyro drives the head in AR mode: `ar.cameraTransform · inverse(viewer)`, applied to the scene
+    /// root so the content is drawn as seen from the gyro head even though `ARView` renders from ARKit's camera.
+    /// Identity otherwise.
+    @ObservationIgnored private var sceneCompensation = matrix_identity_float4x4
+    @ObservationIgnored private var sceneCompensated = false
     @ObservationIgnored private let thermal = ThermalGovernor.shared
     /// ARKit (camera + LiDAR) is switched off: inside the VR headset, or in a fully immersive world.
     /// The head pose then comes from the gyroscope.
@@ -440,6 +445,28 @@ final class AppModel {
         }
     }
 
+    /// Makes the gyro head visible in AR mode: during the fallback (and the blend back) the whole scene root is
+    /// moved by `C_ar · C_viewer⁻¹`, so ARKit's render camera sees the content exactly as the gyro head would.
+    private func updateSceneCompensation() {
+        let active = !arSuspended && !glassesActive && (gyroFallbackActive || recoverFrom != nil)
+        if active, let viewer = arViewerTransform {
+            sceneCompensation = ar.cameraTransform * viewer.inverse
+            sceneCompensated = true
+            primaryBinding.root.transform = Transform(matrix: sceneCompensation)
+        } else if sceneCompensated {
+            sceneCompensated = false
+            sceneCompensation = matrix_identity_float4x4
+            primaryBinding.root.transform = .identity
+        }
+    }
+
+    /// An ARKit world-space ray → the scene's content space (undoes `sceneCompensation`).
+    private func contentRay(origin: SIMD3<Float>, direction: SIMD3<Float>) -> Ray {
+        guard sceneCompensated else { return Ray(origin: origin, direction: direction) }
+        let inverse = sceneCompensation.inverse
+        return Ray(origin: (inverse * SIMD4<Float>(origin, 1)).xyz, direction: (inverse * SIMD4<Float>(direction, 0)).xyz)
+    }
+
     /// Re-centres the gyro head in front of the user (VR / fully immersive worlds).
     func recenterHead() {
         guard arSuspended else { return }
@@ -570,6 +597,7 @@ final class AppModel {
             setPrimaryViewGyroscopic(false)
         }
         updateARViewer(dt: dt)
+        updateSceneCompensation()
         let viewer = currentViewer
         // The pose is in ARKit's (landscape sensor) camera frame; the render camera is turned to the screen.
         if arSuspended { primaryCamera.transform = Transform(matrix: motionHead.renderTransform(for: interfaceOrientation)) }
@@ -851,7 +879,7 @@ final class AppModel {
             } else {
                 smoothedGaze = sample.ray
             }
-            if let g = smoothedGaze { return g }
+            if let g = smoothedGaze { return contentRay(origin: g.origin, direction: g.direction) }
         }
         smoothedGaze = nil
         return Ray(origin: viewer.position, direction: viewer.forward)
@@ -859,7 +887,7 @@ final class AppModel {
 
     private func ray(through point: CGPoint) -> Ray? {
         guard let r = arView?.ray(through: point) else { return nil }
-        return Ray(origin: r.origin, direction: r.direction)
+        return contentRay(origin: r.origin, direction: r.direction)
     }
 
     // MARK: Pointer input (touch + air pinch) — 3D raycast → window / panel / page
