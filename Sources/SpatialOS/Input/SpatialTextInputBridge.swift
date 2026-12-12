@@ -34,8 +34,9 @@ final class SpatialTextInputBridge {
 
     init() {
         let arabic = AssistantSettings.shared.speechLocale.hasPrefix("ar")
-        kind = arabic ? .arabic : .english
-        lettersKind = kind
+        let initialKind: KeyboardLayoutKind = arabic ? .arabic : .english
+        kind = initialKind
+        lettersKind = initialKind
         speech.onFinal = { [weak self] text in
             self?.isDictating = false
             self?.insert(text)
