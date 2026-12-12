@@ -51,6 +51,9 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     @ObservationIgnored private(set) var isRunning = false
     /// Uptime of the newest camera frame (or of the last `run`, so a fresh start gets a grace period).
     @ObservationIgnored private(set) var lastFrameUptime: TimeInterval = 0
+    /// Watchdog patience: 3 s, doubling after every re-run that still produced no frame (a slow cold start is
+    /// never restarted in a loop), back to 3 s as soon as a frame arrives.
+    @ObservationIgnored private var watchdogTimeout: TimeInterval = 3
     /// Camera format in use, e.g. "1920×1440 @ 60 fps" (shown by the status dot).
     private(set) var videoFormatText = "—"
 
@@ -126,10 +129,11 @@ final class ARSessionController: NSObject, ARSessionDelegate {
     }
 
     /// Camera watchdog: the session should be running but no frame arrived for a while (interrupted
-    /// camera, a resume that never delivered) — run the configuration again.
-    func restartIfStalled(now: TimeInterval, timeout: TimeInterval = 1.6) -> Bool {
-        guard isRunning, now - lastFrameUptime > timeout else { return false }
+    /// camera, a resume that never delivered) — run the configuration again, with growing patience.
+    func restartIfStalled(now: TimeInterval) -> Bool {
+        guard isRunning, now - lastFrameUptime > watchdogTimeout else { return false }
         lastFrameUptime = now
+        watchdogTimeout = min(watchdogTimeout * 2, 24)
         session.run(makeConfiguration(initialMap: nil), options: [])
         return true
     }
@@ -266,6 +270,7 @@ final class ARSessionController: NSObject, ARSessionDelegate {
 
     private func handle(frame: ARFrame) {
         lastFrameUptime = ProcessInfo.processInfo.systemUptime
+        watchdogTimeout = 3
         cameraTransform = frame.camera.transform
         lastCaptured = frame.capturedImage
         if let light = frame.lightEstimate {
