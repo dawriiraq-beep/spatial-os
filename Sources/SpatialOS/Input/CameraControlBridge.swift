@@ -28,14 +28,14 @@ final class CameraControlBridge: NSObject, AVCaptureSessionControlsDelegate {
     @available(iOS 18.0, *)
     func install(on view: UIView) {
         let interaction = AVCaptureEventInteraction(
-            primaryAction: { @Sendable [weak self] event in
+            primary: { @Sendable [weak self] event in
                 let ended = event.phase == .ended
                 Task { @MainActor in
                     guard ended, let self else { return }
                     if self.controlsActive { self.onPin?() } else { self.onNudge?(+1) }
                 }
             },
-            secondaryAction: { @Sendable [weak self] event in
+            secondary: { @Sendable [weak self] event in
                 let ended = event.phase == .ended
                 Task { @MainActor in
                     guard ended, let self else { return }
