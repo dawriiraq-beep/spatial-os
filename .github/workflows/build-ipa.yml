@@ -39,7 +39,8 @@ jobs:
       - name: Archive (unsigned, Release, generic iOS device)
         run: |
           set -o pipefail
-          xcodebuild archive \
+          mkdir -p build
+          if ! xcodebuild archive \
             -project SpatialOS.xcodeproj \
             -scheme SpatialOS \
             -configuration Release \
@@ -50,13 +51,25 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             DEVELOPMENT_TEAM="" \
-            | tee build/xcodebuild.log | (command -v xcbeautify >/dev/null && xcbeautify || cat)
+            > build/xcodebuild.log 2>&1; then
+            echo "::error::xcodebuild archive failed — last 50 log lines:"
+            tail -n 50 build/xcodebuild.log
+            exit 1
+          fi
+          tail -n 5 build/xcodebuild.log
+          echo "Archive contents:"
+          ls -R build/SpatialOS.xcarchive/Products | head -20
 
       - name: Package SpatialOS.ipa
         run: |
-          set -euo pipefail
+          set -eo pipefail
           APP="build/SpatialOS.xcarchive/Products/Applications/SpatialOS.app"
-          test -d "$APP"
+          if [ ! -d "$APP" ]; then
+            echo "::error::SpatialOS.app not found in archive. Last 50 log lines:"
+            tail -n 50 build/xcodebuild.log || true
+            find build/SpatialOS.xcarchive -maxdepth 4 | head -40
+            exit 1
+          fi
           rm -rf Payload SpatialOS.ipa
           mkdir Payload
           cp -R "$APP" Payload/
